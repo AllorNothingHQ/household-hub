@@ -17,7 +17,7 @@ import (
 )
 
 // ReleasesURL is where new Windows builds are published (GitHub releases of the app's own repository).
-const ReleasesURL = "https://api.github.com/repos/aon082910/household-hub/releases/latest"
+const ReleasesURL = "https://api.github.com/repos/AllorNothingHQ/household-hub/releases/latest"
 
 // AssetName is the zip with hhub.exe, HouseholdHub.exe and the icons.
 const AssetName = "HouseholdHub-windows.zip"

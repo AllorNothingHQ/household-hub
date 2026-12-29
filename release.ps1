@@ -33,7 +33,7 @@ Remove-Item $zip -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $here 'hhub.exe'), (Join-Path $here 'HouseholdHub.exe'), (Join-Path $here 'icon.ico'), (Join-Path $here 'icon.png') -DestinationPath $zip
 $notesFile = Join-Path $env:TEMP 'hhub-release-notes.txt'
 [IO.File]::WriteAllText($notesFile, $Notes)
-gh release create "v$Version" $zip --repo aon082910/household-hub --title "Household Hub $Version" --notes-file $notesFile
+gh release create "v$Version" $zip --repo AllorNothingHQ/household-hub --title "Household Hub $Version" --notes-file $notesFile
 
 $apps = 'D:\AI Projects\AoN-Unraid-Apps\AoN-Unraid-Apps'
 Copy-Item $tpl (Join-Path $apps 'Household-Hub\household-hub.xml') -Force
