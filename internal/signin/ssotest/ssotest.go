@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 // Package ssotest is a fake OpenID Connect provider for tests. It listens on http://127.0.0.1 (loopback

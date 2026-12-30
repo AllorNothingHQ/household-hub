@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -445,5 +445,36 @@ func TestLimiter(t *testing.T) {
 	l.Success(k)
 	if l.Blocked(k) {
 		t.Fatal("success did not clear")
+	}
+}
+
+// Repeated header lines: a proxy may add its own line under one that the client sent.
+func TestRepeatedHeaders(t *testing.T) {
+	p, _ := ParseProxies("10.0.0.2, 10.0.0.3")
+	const xff, cf = "X-Forwarded-For", "Cf-Connecting-Ip" // as net/http stores them
+	for _, c := range []struct {
+		name, peer string
+		h          http.Header
+		client     string
+		local      bool
+	}{
+		{"spoofed line above the proxy's", "10.0.0.2:1", http.Header{xff: {"192.168.1.5", "203.0.113.9"}}, "203.0.113.9", false},
+		{"walk crosses lines", "10.0.0.2:1", http.Header{xff: {"192.168.1.5, 203.0.113.9", "10.0.0.3"}}, "203.0.113.9", false},
+		{"local client on the last line", "10.0.0.2:1", http.Header{xff: {"203.0.113.9", "192.168.1.5"}}, "192.168.1.5", true},
+		{"broken last line", "10.0.0.2:1", http.Header{xff: {"192.168.1.5", "unknown"}}, "10.0.0.2", false},
+		{"empty first line, trusted peer", "10.0.0.2:1", http.Header{cf: {"", "203.0.113.9"}}, "10.0.0.2", false},
+		{"empty first line, untrusted peer", "127.0.0.1:1", http.Header{xff: {"", "203.0.113.9"}}, "127.0.0.1", false},
+	} {
+		if client, local := p.Client(c.peer, c.h); client != c.client || local != c.local {
+			t.Errorf("%s: got %s %v, want %s %v", c.name, client, local, c.client, c.local)
+		}
+	}
+	r := httptest.NewRequest("GET", "http://app/", nil)
+	r.RemoteAddr = "10.0.0.2:1"
+	for _, names := range [][]string{{"admin", "guest"}, {"admin", "admin"}, {"", "admin"}, {"admin", ""}} {
+		r.Header["Remote-User"] = names
+		if got := p.ProxyUser(r, "Remote-User"); got != "" {
+			t.Errorf("ProxyUser with %q: got %q", names, got)
+		}
 	}
 }

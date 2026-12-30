@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -24,10 +24,10 @@ import (
 	"time"
 )
 
-// 2.1 sections: limiter, seal, sso_config, sso_client.
+// 2.1 sections: limiter, seal, sso_config, sso_client. 2.2: limiter_attempt.
 
 type limitStep struct {
-	Op, Client, Name, Prefix string
+	Op, Client, Name, Prefix, ID string
 	Times, Count             int
 	Seconds                  int64
 	Want                     bool
@@ -45,12 +45,15 @@ type ssoHTTP struct {
 	Fail        bool
 }
 
+type limitCase struct {
+	Name         string
+	MaxPerClient int `json:"max_per_client"`
+	Steps        []limitStep
+}
+
 type cases21 struct {
-	Limiter []struct {
-		Name         string
-		MaxPerClient int `json:"max_per_client"`
-		Steps        []limitStep
-	}
+	Limiter        []limitCase
+	LimiterAttempt []limitCase `json:"limiter_attempt"`
 	Seal []struct {
 		Name, Key, Account, Nonce, Text, Sealed string
 		OK                                      bool `json:"ok"`
@@ -90,11 +93,19 @@ func load21(t *testing.T) cases21 {
 	if len(c.Limiter) == 0 || len(c.Seal) == 0 || len(c.SSOConfig) == 0 || len(c.SSOClient) == 0 {
 		t.Fatal("cases.json is missing a 2.1 section")
 	}
+	if len(c.LimiterAttempt) == 0 {
+		t.Fatal("cases.json is missing the 2.2 section")
+	}
 	return c
 }
 
-func TestConformanceLimiter(t *testing.T) {
-	for _, c := range load21(t).Limiter {
+func TestConformanceLimiter(t *testing.T) { runLimiter(t, load21(t).Limiter) }
+
+func TestConformanceLimiterAttempt(t *testing.T) { runLimiter(t, load21(t).LimiterAttempt) }
+
+func runLimiter(t *testing.T, cases []limitCase) {
+	for _, c := range cases {
+		attempts := map[string]*Attempt{}
 		now := time.Unix(1800000000, 0)
 		l := &Limiter{MaxPerClient: c.MaxPerClient, Now: func() time.Time { return now }}
 		var run func(steps []limitStep, at string)
@@ -112,6 +123,26 @@ func TestConformanceLimiter(t *testing.T) {
 							l.Fail(LimitKey(st.Client, fmt.Sprintf("%s%d", st.Prefix, n)))
 						}
 					}
+				case "attempt":
+					for n := range st.Times {
+						a := l.Attempt(key)
+						if (a != nil) != st.Want {
+							t.Errorf("%s step %s%d: attempt %d allowed %v want %v", c.Name, at, i, n, a != nil, st.Want)
+						}
+						if st.ID != "" {
+							attempts[st.ID] = a
+						}
+					}
+				case "attempt_spray":
+					for n := range st.Count {
+						for range st.Times {
+							if a := l.Attempt(LimitKey(st.Client, fmt.Sprintf("%s%d", st.Prefix, n))); (a != nil) != st.Want {
+								t.Errorf("%s step %s%d: name %d allowed %v want %v", c.Name, at, i, n, a != nil, st.Want)
+							}
+						}
+					}
+				case "give_back":
+					attempts[st.ID].GiveBack()
 				case "success":
 					l.Success(key)
 				case "advance":
@@ -130,6 +161,52 @@ func TestConformanceLimiter(t *testing.T) {
 			}
 		}
 		run(c.Steps, "")
+	}
+}
+
+// A burst: every request passes or fails the check before the first one finishes its password hash (S-RATE-5).
+func TestLimiterBurst(t *testing.T) {
+	const requests = 200
+	burst := func(name func(i int) string) int {
+		l := &Limiter{}
+		var allowed atomic.Int32
+		var checked, done sync.WaitGroup
+		checked.Add(requests)
+		for i := range requests {
+			done.Go(func() {
+				a := l.Attempt(LimitKey("203.0.113.9", name(i)))
+				checked.Done()
+				checked.Wait() // the hash: nobody has an answer before all have asked
+				if a != nil {
+					allowed.Add(1)
+				}
+			})
+		}
+		done.Wait()
+		return int(allowed.Load())
+	}
+	if n := burst(func(int) string { return "aon0829" }); n != 10 {
+		t.Errorf("one name: %d guesses, want 10", n)
+	}
+	if n := burst(func(i int) string { return fmt.Sprint("user", i) }); n != 50 {
+		t.Errorf("many names: %d guesses, want 50", n)
+	}
+}
+
+func TestLimiterGiveBackInParallel(t *testing.T) {
+	l := &Limiter{}
+	key := LimitKey("203.0.113.9", "aon0829")
+	for range 9 {
+		l.Attempt(key)
+	}
+	a := l.Attempt(key)
+	var wg sync.WaitGroup
+	for range 50 {
+		wg.Go(a.GiveBack)
+	}
+	wg.Wait()
+	if l.Attempt(key) == nil || l.Attempt(key) != nil {
+		t.Fatal("an attempt must be given back exactly once")
 	}
 }
 

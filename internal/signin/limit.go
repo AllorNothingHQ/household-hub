@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -10,6 +10,7 @@ import (
 )
 
 // Limiter counts failed sign-in tries per key (S-RATE-1, S-RATE-2) and per client address (S-RATE-4).
+// Use Attempt before the password check, so tries that arrive together cannot all pass (S-RATE-5).
 // Safe for concurrent use.
 type Limiter struct {
 	Max    int           // failures allowed in Window per key (default 10)
@@ -69,12 +70,17 @@ func (l *Limiter) drop(key string) {
 }
 
 // Blocked reports whether key has used up its tries in the current window (S-RATE-1), or its client
-// address has used up the tries of all names together (S-RATE-4).
+// address has used up the tries of all names together (S-RATE-4). It counts nothing: before a password or code
+// check use Attempt.
 func (l *Limiter) Blocked(key string) bool {
-	m, w, c := l.cfg()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	now := l.now()
+	return l.blocked(key, l.now())
+}
+
+// blocked is Blocked. The caller holds l.mu.
+func (l *Limiter) blocked(key string, now time.Time) bool {
+	m, w, c := l.cfg()
 	if h := l.hits[key]; h != nil {
 		if now.Sub(h.first) > w {
 			l.drop(key)
@@ -99,16 +105,21 @@ func (l *Limiter) Blocked(key string) bool {
 	return false
 }
 
-// Fail records one failed try.
+// Fail records one failed try. Do not call it for a try that Attempt counted.
 func (l *Limiter) Fail(key string) {
-	_, w, _ := l.cfg()
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.count(key, l.now())
+}
+
+// count adds one try to key. The caller holds l.mu.
+func (l *Limiter) count(key string, now time.Time) *hit {
+	_, w, _ := l.cfg()
 	if l.hits == nil {
 		l.hits, l.clients = map[string]*hit{}, map[string]map[string]*hit{}
 	}
-	now := l.now()
-	if h := l.hits[key]; h != nil && now.Sub(h.first) <= w {
+	h := l.hits[key]
+	if h != nil && now.Sub(h.first) <= w {
 		h.n++
 	} else {
 		h = &hit{n: 1, first: now}
@@ -127,6 +138,43 @@ func (l *Limiter) Fail(key string) {
 			}
 		}
 	}
+	return h
+}
+
+// Attempt is a try that Limiter.Attempt counted.
+type Attempt struct {
+	l   *Limiter
+	key string
+	h   *hit // nil after GiveBack
+}
+
+// Attempt checks key as Blocked does and counts the try, in one step (S-RATE-5). nil: blocked, nothing is
+// counted, answer "too many tries". Call it before the password hash. Then:
+//   - wrong password or code: nothing, the try is counted;
+//   - signed in: Success(key);
+//   - right password, second step still to come: nothing, the try stays counted (S-2FA-5);
+//   - no answer about the password or code (an internal error, busy): GiveBack.
+func (l *Limiter) Attempt(key string) *Attempt {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.now()
+	if l.blocked(key, now) {
+		return nil
+	}
+	return &Attempt{l: l, key: key, h: l.count(key, now)}
+}
+
+// GiveBack takes this try out of the count, once. After a Success for the key or the end of the window it does
+// nothing, so it never takes back another request's try.
+func (a *Attempt) GiveBack() {
+	a.l.mu.Lock()
+	defer a.l.mu.Unlock()
+	if a.h != nil && a.l.hits[a.key] == a.h {
+		if a.h.n--; a.h.n == 0 {
+			a.l.drop(a.key)
+		}
+	}
+	a.h = nil
 }
 
 // Success clears the counter for key. The failures of other names from the same address stay (S-RATE-4).

@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -125,7 +125,7 @@ func (s *SecondStep) Peek(token string) (string, bool) {
 // UseBackupCode) and saves the new last step or the remaining backup codes.
 //
 // Results: (user, true, nil) right code, the step is used up: make the session;
-// (user, false, nil) wrong code: count it in the limiter (after MaxTries wrong codes the step ends);
+// (user, false, nil) wrong code: a failed try for the limiter (after MaxTries wrong codes the step ends);
 // ("", false, ErrStepEnded) unknown, used or expired: ask for the password again;
 // (user, false, ErrStepBusy) another check is running: not a wrong try;
 // (user, false, err) check failed with err: not a wrong try, the step stays.

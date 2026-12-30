@@ -518,13 +518,14 @@ func (sv *Server) setup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := signin.LimitKey(client, "#setup")
-	if sv.limit.Blocked(key) {
-		writeJSON(w, 429, map[string]string{"error": "too many wrong setup codes; wait 15 minutes"})
-		return
-	}
 	var in struct{ Code, DisplayName, Password, Password2, HouseholdName string }
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
+		return
+	}
+	try := sv.limit.Attempt(key) // S-RATE-5: checked and counted in one step
+	if try == nil {
+		writeJSON(w, 429, map[string]string{"error": "too many wrong setup codes; wait 15 minutes"})
 		return
 	}
 	var u *core.User
@@ -542,6 +543,9 @@ func (sv *Server) setup(w http.ResponseWriter, r *http.Request) {
 		u, err = sv.Store.ClaimFirstAccount(sv.AuthUsername, in.DisplayName, h)
 		return err
 	})
+	if err != nil { // busy, a refused password or a database error: not a wrong try (S-SETUP-9)
+		try.GiveBack()
+	}
 	switch {
 	case errors.Is(err, signin.ErrSetupBusy):
 		writeJSON(w, 409, map[string]string{"error": "another first login is running; try again in a moment"})
@@ -549,11 +553,10 @@ func (sv *Server) setup(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, core.ErrClaimed):
 		writeJSON(w, 409, map[string]string{"error": "already set up"})
 		return
-	case err != nil: // the code stays valid and this is not a wrong try (S-SETUP-9)
+	case err != nil: // the code stays valid
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	case !claimed:
-		sv.limit.Fail(key)
 		log.Printf("first login failed from %s: wrong setup code", client)
 		sv.Store.Audit(0, "wrong setup code", "", client)
 		writeJSON(w, 401, map[string]string{"error": "wrong setup code: use the newest code in the server log"})
@@ -584,22 +587,25 @@ func (sv *Server) login(w http.ResponseWriter, r *http.Request) {
 	ip := sv.clientIP(r)
 	name := trimName(strings.TrimSpace(in.Username))
 	key := signin.LimitKey(ip, name)
-	if sv.limit.Blocked(key) {
+	try := sv.limit.Attempt(key) // S-RATE-5: checked and counted in one step
+	if try == nil {
 		writeJSON(w, 429, map[string]string{"error": "too many failed sign-ins; wait 15 minutes"})
 		return
 	}
 	u, err := sv.Store.Login(in.Username, in.Password)
 	if err != nil {
-		sv.limit.Fail(key)
+		if !errors.Is(err, core.ErrBadLogin) {
+			try.GiveBack() // a database error
+		}
 		log.Printf("sign-in failed: %q from %s: wrong username or password", name, ip)
 		sv.Store.Audit(0, "failed sign-in", name, ip)
 		writeJSON(w, 401, map[string]string{"error": err.Error()})
 		return
 	}
 	if sv.Store.TwoStepOn(u.ID) {
-		// S-2FA-5: the right password counts as a try; the counter is cleared only after a right code
-		sv.limit.Fail(key)
+		// S-2FA-5: the right password stays counted as a try; the counter is cleared only after a right code
 		if !sv.beginStep(w, r, sv.step, u) {
+			try.GiveBack()
 			return
 		}
 		log.Printf("sign-in: %s from %s: password right, code next", u.Username, ip)
@@ -687,10 +693,13 @@ func (sv *Server) myPassword(w http.ResponseWriter, r *http.Request, u *core.Use
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	if !sv.Store.CheckPassword(u.ID, in.Current) {
-		return nil, bad("current password is wrong")
-	}
-	if err := sv.Store.SetPassword(u.ID, in.New); err != nil {
+	err := sv.counted(r, u, func() (bool, error) {
+		if !sv.Store.CheckPassword(u.ID, in.Current) {
+			return true, bad("current password is wrong")
+		}
+		return false, sv.Store.SetPassword(u.ID, in.New)
+	})
+	if err != nil {
 		return nil, err
 	}
 	// every other browser sign-in of this user ends; this one stays (S-SESS-4)
@@ -735,10 +744,14 @@ func (sv *Server) newAgentToken(w http.ResponseWriter, r *http.Request, u *core.
 	if err := readJSON(r, &in); err != nil {
 		return nil, err
 	}
-	if !sv.Store.CheckPassword(u.ID, in.Password) {
-		return nil, httpErr{403, "wrong password"}
-	}
-	tok, err := sv.Store.NewAgentToken(u.ID, in.Label)
+	var tok string
+	err := sv.counted(r, u, func() (wrong bool, err error) {
+		if !sv.Store.CheckPassword(u.ID, in.Password) {
+			return true, httpErr{403, "wrong password"}
+		}
+		tok, err = sv.Store.NewAgentToken(u.ID, in.Label)
+		return false, err
+	})
 	if err != nil {
 		return nil, err
 	}

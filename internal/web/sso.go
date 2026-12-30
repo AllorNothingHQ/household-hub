@@ -32,17 +32,18 @@ func (sv *Server) ssoStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ip := sv.clientIP(r)
-	if sv.limit.Blocked(sv.ssoKey(r)) {
+	try := sv.limit.Attempt(sv.ssoKey(r)) // S-RATE-5: a start that fails stays counted
+	if try == nil {
 		ssoBack(w, r, "blocked")
 		return
 	}
 	to, err := sv.SSO.Begin(w, r, "", sv.secureReq(r))
 	if err != nil {
-		sv.limit.Fail(sv.ssoKey(r))
 		log.Printf("single sign-on failed: client %s, reason %s", ip, signin.SSOKind(err))
 		ssoBack(w, r, "failed")
 		return
 	}
+	try.GiveBack()
 	http.Redirect(w, r, to, http.StatusSeeOther)
 }
 
@@ -54,13 +55,12 @@ func (sv *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := sv.clientIP(r)
 	key := sv.ssoKey(r)
-	if sv.limit.Blocked(key) {
+	if sv.limit.Attempt(key) == nil { // S-RATE-5: counted before the check; only Success clears it
 		ssoBack(w, r, "blocked")
 		return
 	}
 	claims, link, err := sv.SSO.Finish(w, r, sv.secureReq(r))
 	if err != nil {
-		sv.limit.Fail(key)
 		log.Printf("single sign-on failed: client %s, reason %s", ip, signin.SSOKind(err)) // S-LOG-1: the kind only
 		ssoBack(w, r, "failed")
 		return
@@ -68,7 +68,6 @@ func (sv *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	if link != "" {
 		// A link round-trip makes no session and changes none; it binds only for the session's own account.
 		if err := sv.bindLink(r, link, claims.Key()); err != nil {
-			sv.limit.Fail(key)
 			log.Printf("single sign-on link refused: client %s: %v", ip, err)
 			ssoBack(w, r, "failed")
 			return
@@ -79,7 +78,6 @@ func (sv *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	u, err := sv.Store.UserByOIDCKey(claims.Key())
 	if err != nil {
-		sv.limit.Fail(key)
 		name, _ := claims.Claims["preferred_username"].(string)
 		log.Printf("single sign-on refused: name %q from %s: no member is linked to this account", trimName(name), ip)
 		sv.Store.Audit(0, "single sign-on refused", trimName(name), ip)
@@ -108,13 +106,14 @@ func (sv *Server) ssoCallback(w http.ResponseWriter, r *http.Request) {
 		ssoBack(w, r, "failed")
 		return
 	}
-	if sv.limit.Blocked(userKey) {
+	try := sv.limit.Attempt(userKey)
+	if try == nil {
 		ssoBack(w, r, "blocked")
 		return
 	}
-	sv.limit.Fail(userKey)
 	tok, err := sv.ssoStep.Begin(strconv.FormatInt(u.ID, 10))
 	if err != nil {
+		try.GiveBack()
 		log.Printf("single sign-on: %s: %v", u.Username, err)
 		ssoBack(w, r, "failed")
 		return
