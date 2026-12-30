@@ -46,7 +46,11 @@ func (sv *Server) routesSecurity() {
 		if err := readJSON(r, &in); err != nil {
 			return nil, err
 		}
-		codes, err := sv.Store.EnableTwoStep(u, in.Code)
+		var codes []string
+		err := sv.counted(r, u, func() (wrong bool, err error) {
+			codes, err = sv.Store.EnableTwoStep(u, in.Code)
+			return errors.Is(err, core.ErrWrongCode), err
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -74,13 +78,18 @@ func (sv *Server) routesSecurity() {
 		if err := readJSON(r, &in); err != nil {
 			return nil, err
 		}
-		if err := sv.recheck(r, u, in.Password, "", false); err != nil {
-			return nil, err
-		}
-		codes, err := sv.Store.NewBackupCodes(u, in.Code)
+		var codes []string
+		err := sv.counted(r, u, func() (wrong bool, err error) {
+			if !sv.Store.CheckPassword(u.ID, in.Password) {
+				return true, bad("password is wrong")
+			}
+			if codes, err = sv.Store.NewBackupCodes(u, in.Code); err != nil {
+				return errors.Is(err, core.ErrWrongCode), bad(err.Error())
+			}
+			return false, nil
+		})
 		if err != nil {
-			sv.limit.Fail(signin.LimitKey(sv.clientIP(r), trimName(u.Username)))
-			return nil, bad(err.Error())
+			return nil, err
 		}
 		return map[string]any{"backup_codes": codes}, nil
 	})
@@ -98,28 +107,36 @@ func (sv *Server) routesSecurity() {
 
 var errTooMany = httpErr{429, "too many failed tries; wait 15 minutes"}
 
-// recheck asks a signed-in member for the password again, and with code also a current code (a backup code
-// too when withBackup). Wrong answers count in the sign-in limiter (S-RATE-1).
-func (sv *Server) recheck(r *http.Request, u *core.User, password, code string, withBackup bool) error {
-	key := signin.LimitKey(sv.clientIP(r), trimName(u.Username))
-	if sv.limit.Blocked(key) {
+// counted runs a password or code check of a signed-in member as one try in the sign-in limiter (S-RATE-1). The
+// try is counted before the check, so checks that arrive together cannot pass the limit (S-RATE-5). It stays
+// counted only when check reports a wrong password or code.
+func (sv *Server) counted(r *http.Request, u *core.User, check func() (wrong bool, err error)) error {
+	try := sv.limit.Attempt(signin.LimitKey(sv.clientIP(r), trimName(u.Username)))
+	if try == nil {
 		return errTooMany
 	}
-	if !sv.Store.CheckPassword(u.ID, password) {
-		sv.limit.Fail(key)
-		return bad("password is wrong")
+	wrong, err := check()
+	if !wrong {
+		try.GiveBack()
 	}
-	if code == "" && !withBackup {
-		return nil
-	}
-	if !sv.Store.TwoStepOn(u.ID) {
-		return bad("two-step sign-in is off")
-	}
-	if !sv.Store.CheckSecondStep(u.ID, code, withBackup) {
-		sv.limit.Fail(key)
-		return bad("that code is not right")
-	}
-	return nil
+	return err
+}
+
+// recheck asks a signed-in member for the password again and for a current code (a backup code too when
+// withBackup).
+func (sv *Server) recheck(r *http.Request, u *core.User, password, code string, withBackup bool) error {
+	return sv.counted(r, u, func() (bool, error) {
+		if !sv.Store.CheckPassword(u.ID, password) {
+			return true, bad("password is wrong")
+		}
+		if !sv.Store.TwoStepOn(u.ID) {
+			return false, bad("two-step sign-in is off")
+		}
+		if !sv.Store.CheckSecondStep(u.ID, code, withBackup) {
+			return true, bad("that code is not right")
+		}
+		return false, nil
+	})
 }
 
 // beginStep starts a pending second step for u and sets its cookie. It answers the request itself when that
@@ -179,18 +196,22 @@ func (sv *Server) loginCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := signin.LimitKey(ip, trimName(u.Username))
-	if sv.limit.Blocked(key) {
-		writeJSON(w, 429, map[string]string{"error": "too many failed sign-ins; wait 15 minutes"})
-		return
-	}
 	var in struct{ Code string }
 	if err := readJSON(r, &in); err != nil {
 		writeJSON(w, 400, map[string]string{"error": err.Error()})
 		return
 	}
+	try := sv.limit.Attempt(key) // S-RATE-5: checked and counted in one step
+	if try == nil {
+		writeJSON(w, 429, map[string]string{"error": "too many failed sign-ins; wait 15 minutes"})
+		return
+	}
 	_, good, err := st.Check(c.Value, func(string) (bool, error) {
 		return sv.Store.CheckSecondStep(u.ID, in.Code, true), nil
 	})
+	if err != nil { // a busy or ended step: not a wrong try
+		try.GiveBack()
+	}
 	switch {
 	case errors.Is(err, signin.ErrStepBusy):
 		writeJSON(w, 409, map[string]string{"error": "a code is being checked; try again"})
@@ -203,7 +224,6 @@ func (sv *Server) loginCode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]string{"error": "the code could not be checked"})
 		return
 	case !good:
-		sv.limit.Fail(key)
 		log.Printf("sign-in failed: %s from %s: wrong code", u.Username, ip)
 		sv.Store.Audit(u.ID, "wrong sign-in code", "", ip)
 		if _, live := st.Peek(c.Value); !live {

@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -108,7 +108,7 @@ func (s *SetupCode) match(input string) (bool, string) {
 // check the new password (CheckPolicy, the repeat field), hash it and save it. The code is used up only
 // if fn returns nil; if fn fails, the code stays valid, the try is not counted, and fn's error is returned.
 //
-// Results: (true, nil) claimed; (false, nil) wrong code or no code waiting (count it in the limiter);
+// Results: (true, nil) claimed; (false, nil) wrong code or no code waiting (a failed try for the limiter);
 // (false, ErrSetupBusy) another claim is running; (false, err) fn failed.
 // fn runs without the lock held; it must not call Use or Check.
 func (s *SetupCode) Use(input string, fn func() error) (bool, error) {

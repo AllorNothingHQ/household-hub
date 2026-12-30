@@ -1,4 +1,4 @@
-// Vendored from aon082910/aon-signin go/signin at commit b038548 (AoN Sign-In Spec 2.1.0).
+// Vendored from aon082910/aon-signin go/signin at commit 5ecbb8d (AoN Sign-In Spec 2.2.0).
 // Do not edit here: fix aon-signin, then copy the files again.
 
 package signin
@@ -69,16 +69,13 @@ func PeerIP(remoteAddr string) string {
 func (p Proxies) Client(remoteAddr string, h http.Header) (client string, local bool) {
 	peer := PeerIP(remoteAddr)
 	if !p.Trusted(peer) {
-		for _, name := range ForwardingHeaders {
-			if h.Get(name) != "" {
-				return peer, false // forwarded by something we do not trust: never local
-			}
-		}
-		return peer, isPrivate(peer)
+		// Forwarded by something we do not trust: never local.
+		return peer, !forwarded(h) && isPrivate(peer)
 	}
 	client = peer
 	found := false // the walk reached an entry that is not a trusted proxy: the real client
-	parts := strings.Split(h.Get("X-Forwarded-For"), ",")
+	// A proxy may add its own X-Forwarded-For line below one from the client: all lines are one list.
+	parts := strings.Split(strings.Join(h.Values("X-Forwarded-For"), ","), ",")
 	for i := len(parts) - 1; i >= 0; i-- {
 		ip := strings.TrimSpace(parts[i])
 		a, err := netip.ParseAddr(ip)
@@ -91,17 +88,25 @@ func (p Proxies) Client(remoteAddr string, h http.Header) (client string, local 
 			break
 		}
 	}
-	if !found {
+	if !found && forwarded(h) {
 		// S-NET-6 (1.0.2): a trusted proxy forwarded the request, but X-Forwarded-For is missing,
 		// broken or names only trusted proxies, so the real client is unknown: never local.
 		// A trusted peer with no forwarding header at all is the proxy's own request.
-		for _, name := range ForwardingHeaders {
-			if h.Get(name) != "" {
-				return client, false
+		return client, false
+	}
+	return client, isPrivate(client)
+}
+
+// forwarded reports whether any line of a forwarding header has a value. An empty line above it hides nothing.
+func forwarded(h http.Header) bool {
+	for _, name := range ForwardingHeaders {
+		for _, v := range h.Values(name) {
+			if v != "" {
+				return true
 			}
 		}
 	}
-	return client, isPrivate(client)
+	return false
 }
 
 // MachineHeaders are the headers whose presence means a proxy may have forwarded the request (S-NET-7).
@@ -147,10 +152,15 @@ func (p Proxies) IsHTTPS(r *http.Request) bool {
 }
 
 // ProxyUser returns the username from the proxy sign-in header (S-PROXY-1). It is empty unless
-// header is set and the peer is a trusted proxy. The app must still check that the user exists and is active.
+// header is set, the peer is a trusted proxy and the header appears exactly once: of two lines, one may come
+// from the client. The app must still check that the user exists and is active.
 func (p Proxies) ProxyUser(r *http.Request, header string) string {
 	if header == "" || !p.Trusted(PeerIP(r.RemoteAddr)) {
 		return ""
 	}
-	return strings.TrimSpace(r.Header.Get(header))
+	names := r.Header.Values(header)
+	if len(names) != 1 {
+		return ""
+	}
+	return strings.TrimSpace(names[0])
 }
