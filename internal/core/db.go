@@ -533,6 +533,10 @@ var migrations = []string{
 	ALTER TABLE users ADD COLUMN oidc_key TEXT;
 	CREATE UNIQUE INDEX users_oidc_key ON users(oidc_key) WHERE oidc_key IS NOT NULL;
 	ALTER TABLE sessions ADD COLUMN source TEXT NOT NULL DEFAULT 'password';`,
+	// 15: which imported row and which email an entry stood for ('' = none yet, '-' = one without an id,
+	// '?' = saved before this was recorded; see findDuplicate)
+	`ALTER TABLE transactions ADD COLUMN absorbed_import TEXT NOT NULL DEFAULT '?';
+	ALTER TABLE transactions ADD COLUMN absorbed_email TEXT NOT NULL DEFAULT '?';`,
 }
 
 // Open opens (and creates or migrates) the database at path.

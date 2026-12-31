@@ -304,7 +304,7 @@ func (s *Store) SaveTransaction(uid int64, t *Transaction) error {
 		if t.Source == "" {
 			t.Source = "manual"
 		}
-		res, err := s.DB.Exec(`INSERT INTO transactions(date,amount_cents,account_id,category_id,payee,notes,user_id,private,bill_id,created,external_id,source,transfer,business,txn_time,txn_type,txn_status,reversal,user_edited) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		res, err := s.DB.Exec(`INSERT INTO transactions(date,amount_cents,account_id,category_id,payee,notes,user_id,private,bill_id,created,external_id,source,transfer,business,txn_time,txn_type,txn_status,reversal,user_edited,absorbed_import,absorbed_email) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','')`,
 			t.Date, t.AmountCents, nullID(t.AccountID), nullID(t.CategoryID), strings.TrimSpace(t.Payee), t.Notes, uid, b2i(t.Private), nullID(t.BillID), s.nowStr(), strings.TrimSpace(t.ExternalID), t.Source, b2i(t.Transfer), b2i(t.Business),
 			strings.TrimSpace(t.TxnTime), strings.TrimSpace(t.TxnType), strings.TrimSpace(t.TxnStatus), strings.TrimSpace(t.Reversal), b2i(t.UserEdited))
 		if err == nil {
