@@ -375,12 +375,20 @@ func (s *Store) DeleteTransaction(uid, id int64) error {
 	return s.trashThen("transaction", label, owner, priv == 1, uid, []partQuery{
 		{"transactions", "id=? OR parent_id=?", []any{id, id}},
 		{"attachments", "transaction_id=?", []any{id}},
+		{"bill_payments", "transaction_id=?", []any{id}},
 	}, func() error {
-		if err := mustChange(s.DB.Exec(`DELETE FROM transactions WHERE id=?`, id)); err != nil {
+		tx, err := s.DB.Begin()
+		if err != nil {
 			return err
 		}
-		s.DB.Exec(`UPDATE bill_payments SET transaction_id=NULL WHERE transaction_id=?`, id)
-		return nil
+		defer tx.Rollback()
+		if err := mustChange(tx.Exec(`DELETE FROM transactions WHERE id=?`, id)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM bill_payments WHERE transaction_id=?`, id); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 }
 

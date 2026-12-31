@@ -414,3 +414,60 @@ func TestAllDayRemindersOnTheDay(t *testing.T) {
 		t.Errorf("sent %v", f.sent)
 	}
 }
+
+func TestDeletedPaymentUnpaysBill(t *testing.T) {
+	s := newStore(t)
+	s.Now = func() time.Time { return at("2026-11-20T10:00") }
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	b := Bill{Name: "Rent", AmountCents: 150000, StartDate: "2026-11-01", Freq: "monthly"}
+	s.SaveBill(mom.ID, &b)
+	due := func() BillDue {
+		t.Helper()
+		dues, _ := s.BillDues(mom.ID, at("2026-11-01"), at("2026-11-01"))
+		if len(dues) != 1 {
+			t.Fatalf("dues %+v", dues)
+		}
+		return dues[0]
+	}
+	del := func() int64 { // deletes the only transaction and returns its place in "recently deleted"
+		t.Helper()
+		txs, _ := s.ListTransactions(mom.ID, TxFilter{})
+		if len(txs) != 1 {
+			t.Fatalf("transactions %+v", txs)
+		}
+		if err := s.DeleteTransaction(mom.ID, txs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		tr, _ := s.ListTrash(mom)
+		return tr[0].ID
+	}
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "2026-11-02", 0, true)
+	id := del()
+	if d := due(); d.Paid || !d.Overdue {
+		t.Error("the bill stayed paid without its payment")
+	}
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Fatal(err)
+	}
+	if d := due(); !d.Paid || d.PaidDate != "2026-11-02" {
+		t.Errorf("restored payment does not pay the bill: %+v", d)
+	}
+	// paid again in the meantime: the expense comes back, the newer payment stays
+	id = del()
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "2026-11-19", 0, false)
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Errorf("restore after paying again: %v", err)
+	}
+	if d := due(); d.PaidDate != "2026-11-19" {
+		t.Errorf("newer payment lost: %+v", d)
+	}
+	// the bill is gone: the expense still comes back
+	s.UnpayBill(mom.ID, b.ID, "2026-11-01")
+	s.DB.Exec(`DELETE FROM transactions`)
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "", 0, true)
+	id = del()
+	s.DeleteBill(mom.ID, b.ID)
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Errorf("restore without the bill: %v", err)
+	}
+}
