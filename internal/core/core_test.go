@@ -471,3 +471,21 @@ func TestDeletedPaymentUnpaysBill(t *testing.T) {
 		t.Errorf("restore without the bill: %v", err)
 	}
 }
+
+func TestDecimalComma(t *testing.T) {
+	for in, want := range map[string]int64{"12,50": 1250, "-12,5": -1250, "(4,00)": -400, "1.234,56": 123456, "-1.234.567,89": -123456789, "1 234,56": 123456, "0,99": 99, ",99": 99,
+		"1,234": 123400, "1,234.56": 123456, "1,234,567": 123456700, "$1,234.5": 123450} {
+		if got, err := ParseCents(in); err != nil || got != want {
+			t.Errorf("%q: got %d %v want %d", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"1,234,56", "1.23,45"} {
+		if got, err := ParseCents(bad); err == nil {
+			t.Errorf("%q should fail, got %d", bad, got)
+		}
+	}
+	p, err := ParseStatement([]byte("Date;Description;Amount\n11/20/2026;Corner Shop;-12,50\n11/21/2026;Pay;1.234,56\n"), nil)
+	if err != nil || len(p.Rows) != 2 || p.Rows[0].AmountCents != -1250 || p.Rows[1].AmountCents != 123456 {
+		t.Errorf("semicolon file: %v %+v", err, p)
+	}
+}
