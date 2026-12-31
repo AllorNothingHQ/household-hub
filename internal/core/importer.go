@@ -1010,7 +1010,7 @@ func (s *Store) removeImported(uid, accountID int64, externalID string) int {
 		accountID, externalID).Scan(&id) != nil {
 		return 0
 	}
-	if s.DeleteTransaction(uid, id) != nil {
+	if s.deleteTransaction(uid, id, false) != nil {
 		return 0
 	}
 	return 1
@@ -1028,7 +1028,7 @@ func (s *Store) removeHold(uid, accountID int64, r ImportRow) bool {
 		accountID, -r.AmountCents, d.AddDate(0, 0, -30).Format(DateFmt), r.Date).Scan(&id) != nil {
 		return false
 	}
-	return s.DeleteTransaction(uid, id) == nil
+	return s.deleteTransaction(uid, id, false) == nil
 }
 
 // linkRefund writes the reversal note on the payment a refund or reversal undoes.

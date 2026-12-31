@@ -366,6 +366,12 @@ func validClock(v string) bool {
 
 // DeleteTransaction removes a transaction (and un-pays a bill it paid).
 func (s *Store) DeleteTransaction(uid, id int64) error {
+	return s.deleteTransaction(uid, id, true)
+}
+
+// deleteTransaction with unpay=false keeps the bill paid: an import drops an authorization or a released hold
+// that way, because the real charge is another row.
+func (s *Store) deleteTransaction(uid, id int64, unpay bool) error {
 	var payee, date string
 	var amt, owner int64
 	var priv int
@@ -373,11 +379,16 @@ func (s *Store) DeleteTransaction(uid, id int64) error {
 		return ErrNotFound
 	}
 	label := fmt.Sprintf("%s %s %s", date, payee, FormatCents(amt))
-	return s.trashThen("transaction", label, owner, priv == 1, uid, []partQuery{
+	parts := []partQuery{
 		{"transactions", "id=? OR parent_id=?", []any{id, id}},
 		{"attachments", "transaction_id=?", []any{id}},
-		{"bill_payments", "transaction_id=?", []any{id}},
-	}, func() error {
+	}
+	payment := `UPDATE bill_payments SET transaction_id=NULL WHERE transaction_id=?`
+	if unpay {
+		parts = append(parts, partQuery{"bill_payments", "transaction_id=?", []any{id}})
+		payment = `DELETE FROM bill_payments WHERE transaction_id=?`
+	}
+	return s.trashThen("transaction", label, owner, priv == 1, uid, parts, func() error {
 		tx, err := s.DB.Begin()
 		if err != nil {
 			return err
@@ -386,7 +397,7 @@ func (s *Store) DeleteTransaction(uid, id int64) error {
 		if err := mustChange(tx.Exec(`DELETE FROM transactions WHERE id=?`, id)); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`DELETE FROM bill_payments WHERE transaction_id=?`, id); err != nil {
+		if _, err := tx.Exec(payment, id); err != nil {
 			return err
 		}
 		return tx.Commit()

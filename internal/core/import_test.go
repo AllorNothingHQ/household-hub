@@ -618,3 +618,33 @@ func TestOldReviewItemCanBeHandled(t *testing.T) {
 		t.Errorf("missing item: %v", err)
 	}
 }
+
+// An import that drops an authorization or a released hold replaces it by the real charge: the bill stays paid.
+func TestImportCleanupKeepsBillPaid(t *testing.T) {
+	for _, x := range []struct {
+		name, typ string
+		row       ImportRow
+	}{
+		{"authorization", "General Authorization", ImportRow{Date: "2026-11-21", AmountCents: -4000, ExternalID: "A1", Skip: "no money moved", Stale: true}},
+		{"hold", "Account Hold for Open Authorization", ImportRow{Date: "2026-11-22", AmountCents: 4000, ExternalID: "R1", Release: true}},
+	} {
+		s, u, acc := setupFin(t)
+		b := Bill{Name: "Water", AmountCents: 4000, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+		s.SaveBill(u.ID, &b)
+		for _, id := range []string{"A1", "REAL"} { // both were saved by an older import; the bill is linked to the first
+			tx := Transaction{Date: "2026-11-20", AmountCents: -4000, AccountID: &acc, Payee: "WATER DEPT", ExternalID: id, Source: "import"}
+			if id == "A1" {
+				tx.TxnType = x.typ
+			}
+			s.AddImported(u.ID, &tx)
+		}
+		p := &Parsed{Format: "csv", Mapping: Mapping{Profile: "paypal"}, Rows: []ImportRow{x.row}}
+		if _, err := s.CommitImport(u.ID, acc, p, false); err != nil {
+			t.Fatal(err)
+		}
+		dues, _ := s.BillDues(u.ID, at("2026-11-20"), at("2026-11-20"))
+		if n := txCount(s, u.ID); n != 1 || !dues[0].Paid {
+			t.Errorf("%s: %d transactions left, bill paid %v; want 1 and paid", x.name, n, dues[0].Paid)
+		}
+	}
+}
