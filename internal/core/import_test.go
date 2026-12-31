@@ -227,8 +227,11 @@ func TestEmailPreviewAndBills(t *testing.T) {
 	}
 	notice.MessageID = "<g2>"
 	it, _ = s.ProcessEmail(1, false, notice, f)
-	if it.Status != "applied" {
-		t.Fatalf("notice %+v", it)
+	if b, _ := s.GetBill(u.ID, g.ID); it.Status != "review" || b.AmountCents != 13000 { // sender not known for this bill yet
+		t.Fatalf("notice %+v, amount %d", it, b.AmountCents)
+	}
+	if it, err := s.ResolveEmailItem(u.ID, it.ID, "apply", EmailItem{}, nil, f); err != nil || it.Status != "applied" {
+		t.Fatalf("approve %+v %v", it, err)
 	}
 	if b, _ := s.GetBill(u.ID, g.ID); b.AmountCents != 14250 {
 		t.Errorf("bill amount %d", b.AmountCents)
@@ -453,4 +456,195 @@ func TestPayPalPairIsWalletTransfer(t *testing.T) {
 	check("1PR00000000000001", true)
 	check("1PR00000000000002", true)
 	check("1PR00000000000003", false)
+}
+
+func TestBillNameMatchesWholeWords(t *testing.T) {
+	for _, x := range []struct {
+		bill, text string
+		want       bool
+	}{
+		{"Gas", "VEGAS GIFT SHOP", false},
+		{"Gas", "LAS VEGAS", false},
+		{"Rent", "CURRENT TRENDS", false},
+		{"Gas", "CITY GAS CO", true},
+		{"Straight Talk", "STRAIGHTTALK*AIRTIME", true},
+		{"Straight Talk", "billing@mail.straighttalk.example", true},
+		{"T-Mobile", "TMOBILE*AUTO PAY", true},
+		{"Sam's Club", "SAMSCLUB #1234", true},
+		{"Netflix", "NETFLIX.COM 866-000-0000", true},
+	} {
+		if got := billMatches(x.bill, x.text); got != x.want {
+			t.Errorf("%q in %q: %v", x.bill, x.text, got)
+		}
+	}
+}
+
+func TestMatchBillKeepsAmount(t *testing.T) {
+	s, u, acc := setupFin(t)
+	gas := Bill{Name: "Gas", AmountCents: 6000, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	music := Bill{Name: "Tunebox", AmountCents: 1099, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	unknown := Bill{Name: "Water", StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	for _, b := range []*Bill{&gas, &music, &unknown} {
+		s.SaveBill(u.ID, b)
+	}
+	paid := func(id int64, date string) bool {
+		dues, _ := s.BillDues(u.ID, at(date), at(date))
+		for _, d := range dues {
+			if d.BillID == id {
+				return d.Paid
+			}
+		}
+		t.Fatalf("no due date %s", date)
+		return false
+	}
+	for _, x := range []struct {
+		date, payee string
+		cents       int64
+		bill        *Bill
+		due         string
+		paid        bool
+		amount      int64
+	}{
+		{"2026-11-20", "VEGAS GIFT SHOP", -12000, &gas, "2026-11-20", false, 6000},
+		{"2026-11-21", "CITY GAS CO", -45000, &gas, "2026-11-20", true, 6000}, // paid, but far off: the bill keeps its amount
+		{"2026-12-20", "CITY GAS CO", -7500, &gas, "2026-12-20", true, 7500},  // a normal change
+		{"2026-11-20", "TUNEBOXUSA", -2500, &music, "2026-11-20", false, 1099},
+		{"2026-11-21", "TUNEBOXUSA", -1099, &music, "2026-11-20", true, 1099}, // part of a word: only with the same amount
+		{"2026-11-20", "WATER DEPT", -3300, &unknown, "2026-11-20", true, 3300},
+	} {
+		addTx(s, u.ID, acc, x.date, x.cents, x.payee)
+		b, _ := s.GetBill(u.ID, x.bill.ID)
+		if got := paid(x.bill.ID, x.due); got != x.paid || b.AmountCents != x.amount {
+			t.Errorf("%s %s: paid %v amount %d, want %v %d", x.payee, x.date, got, b.AmountCents, x.paid, x.amount)
+		}
+	}
+}
+
+func TestBillAmountFromUnknownSenderWaits(t *testing.T) {
+	s, u, acc := setupFin(t)
+	b := Bill{Name: "GEICO", AmountCents: 13000, StartDate: "2026-12-05", Freq: "monthly", AccountID: &acc}
+	other := Bill{Name: "Water", AmountCents: 4000, StartDate: "2026-12-05", Freq: "monthly", AccountID: &acc}
+	s.SaveBill(u.ID, &b)
+	s.SaveBill(u.ID, &other)
+	n := 0
+	notice := func(from, amount string) *EmailItem {
+		t.Helper()
+		n++
+		it, err := s.ProcessEmail(1, false, &Email{MessageID: "<k" + string(rune('a'+n)) + ">", From: from, Subject: "Your GEICO bill is ready", Date: at("2026-11-24T08:00"),
+			Body: "Amount due: $" + amount + "\nDue date: December 5, 2026"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	check := func(what string, it *EmailItem, status string, amount int64) {
+		t.Helper()
+		got, _ := s.GetBill(u.ID, b.ID)
+		if it.Status != status || got.AmountCents != amount {
+			t.Errorf("%s: %s (%s), bill amount %d, want %s %d", what, it.Status, it.Note, got.AmountCents, status, amount)
+		}
+	}
+	check("unknown sender", notice("GEICO <pay@scam.example>", "999.00"), "review", 13000)
+	// the same amount changes nothing, and earns no trust
+	check("same amount", notice("GEICO <pay@scam.example>", "130.00"), "applied", 13000)
+	check("unknown sender again", notice("GEICO <pay@scam.example>", "998.00"), "review", 13000)
+	// a person approves the real one: from then on that address is known for this bill
+	it := notice("GEICO <billing@geico.example>", "142.50")
+	check("first real one", it, "review", 13000)
+	res, err := s.ResolveEmailItem(u.ID, it.ID, "apply", EmailItem{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("approved", res, "applied", 14250)
+	check("known address", notice("GEICO <BILLING@geico.example>", "150.00"), "applied", 15000)
+	check("two senders", notice("X <pay@scam.example>, GEICO <billing@geico.example>", "997.00"), "review", 15000)
+	check("address in the name", notice("billing@geico.example <pay@scam.example>", "996.00"), "review", 15000)
+	// a rule with a sender and this bill also makes the sender known; the shown name does not count
+	s.SaveRule(&EmailRule{Name: "Other bill", FromContains: "mail.example", SubjectContains: "water", Kind: "bill_notice", BillID: &other.ID, Enabled: true})
+	s.SaveRule(&EmailRule{Name: "Geico", FromContains: "geico-mail", Kind: "bill_notice", BillID: &b.ID, Enabled: true})
+	check("rule", notice("GEICO <no-reply@geico-mail.example>", "160.00"), "applied", 16000)
+	check("rule, name only", notice("geico-mail <pay@scam.example>", "995.00"), "review", 16000)
+}
+
+// A message that could not be saved is read again on the next check, and is then counted once.
+func TestFailedEmailIsRetried(t *testing.T) {
+	s, u, acc := setupFin(t)
+	m := Mailbox{Label: "Bills", Host: "imap.example.test", Username: "b@example.test", Secret: "pw", Folder: "INBOX", Enabled: true}
+	if err := s.SaveMailbox(&m); err != nil {
+		t.Fatal(err)
+	}
+	s.SaveRule(&EmailRule{Name: "Card", FromContains: "card.example", Kind: "transaction", AccountID: &acc, Enabled: true})
+	card := func(id, amount string) Email {
+		return Email{MessageID: id, From: "Card <alerts@card.example>", Subject: "You spent $" + amount + " at Shop", Date: at("2026-11-24T15:00")}
+	}
+	box := []Email{card("<c1>", "3.00"), card("<c2>", "4.00")} // no transaction ids; message n has uid n
+	fetch := func(mb Mailbox, secret string, uv, last uint32) ([]Email, uint32, uint32, error) {
+		return append([]Email{}, box[last:]...), 5, uint32(len(box)), nil
+	}
+	for _, stop := range []string{"INSERT", "UPDATE"} {
+		if _, err := s.DB.Exec(`CREATE TRIGGER fail_mail BEFORE ` + stop + ` ON email_items WHEN NEW.message_id='<c1>' BEGIN SELECT RAISE(ABORT,'disk trouble'); END`); err != nil {
+			t.Fatal(err)
+		}
+		s.ScanMailbox(m.ID, fetch, nil)
+		if mbs, _ := s.ListMailboxes(); stop == "INSERT" && !strings.Contains(mbs[0].LastError, "disk trouble") {
+			t.Errorf("problem not shown: %q", mbs[0].LastError)
+		}
+		s.DB.Exec(`DROP TRIGGER fail_mail`)
+		s.ScanMailbox(m.ID, fetch, nil)
+		if n := txCount(s, u.ID); n != 2 {
+			t.Errorf("after a failed %s and a retry: %d transactions, want 2", stop, n)
+		}
+		if items, _ := s.ListEmailItems("", 10); len(items) != 2 {
+			t.Errorf("after a failed %s and a retry: %d emails listed, want 2", stop, len(items))
+		}
+		s.DB.Exec(`DELETE FROM email_items`)
+		s.DB.Exec(`DELETE FROM transactions`)
+		s.DB.Exec(`UPDATE mailbox_folders SET last_uid=0`)
+	}
+}
+
+func TestOldReviewItemCanBeHandled(t *testing.T) {
+	s, u, _ := setupFin(t)
+	if _, err := s.DB.Exec(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+		INSERT INTO email_items(message_id,received,status,kind) SELECT '<i'||i||'>', CASE WHEN i=0 THEN '2026-01-01T00:00:00Z' ELSE '2026-11-01T00:00:00Z' END, 'review', 'transaction' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	s.DB.QueryRow(`SELECT id FROM email_items WHERE message_id='<i0>'`).Scan(&id)
+	if it, err := s.ResolveEmailItem(u.ID, id, "ignore", EmailItem{}, nil, nil); err != nil || it.Status != "ignored" {
+		t.Errorf("%+v %v", it, err)
+	}
+	if _, err := s.ResolveEmailItem(u.ID, 999999, "ignore", EmailItem{}, nil, nil); err != ErrNotFound {
+		t.Errorf("missing item: %v", err)
+	}
+}
+
+// An import that drops an authorization or a released hold replaces it by the real charge: the bill stays paid.
+func TestImportCleanupKeepsBillPaid(t *testing.T) {
+	for _, x := range []struct {
+		name, typ string
+		row       ImportRow
+	}{
+		{"authorization", "General Authorization", ImportRow{Date: "2026-11-21", AmountCents: -4000, ExternalID: "A1", Skip: "no money moved", Stale: true}},
+		{"hold", "Account Hold for Open Authorization", ImportRow{Date: "2026-11-22", AmountCents: 4000, ExternalID: "R1", Release: true}},
+	} {
+		s, u, acc := setupFin(t)
+		b := Bill{Name: "Water", AmountCents: 4000, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+		s.SaveBill(u.ID, &b)
+		for _, id := range []string{"A1", "REAL"} { // both were saved by an older import; the bill is linked to the first
+			tx := Transaction{Date: "2026-11-20", AmountCents: -4000, AccountID: &acc, Payee: "WATER DEPT", ExternalID: id, Source: "import"}
+			if id == "A1" {
+				tx.TxnType = x.typ
+			}
+			s.AddImported(u.ID, &tx)
+		}
+		p := &Parsed{Format: "csv", Mapping: Mapping{Profile: "paypal"}, Rows: []ImportRow{x.row}}
+		if _, err := s.CommitImport(u.ID, acc, p, false); err != nil {
+			t.Fatal(err)
+		}
+		dues, _ := s.BillDues(u.ID, at("2026-11-20"), at("2026-11-20"))
+		if n := txCount(s, u.ID); n != 1 || !dues[0].Paid {
+			t.Errorf("%s: %d transactions left, bill paid %v; want 1 and paid", x.name, n, dues[0].Paid)
+		}
+	}
 }

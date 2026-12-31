@@ -85,6 +85,7 @@ type Bill struct {
 	URL         string `json:"url"`
 	Notes       string `json:"notes"`
 	Active      bool   `json:"active"`
+	openDues    string // unpaid due dates before StartDate, kept by RescheduleBill
 }
 
 // BillDue is one due date of a bill.
@@ -304,7 +305,7 @@ func (s *Store) SaveTransaction(uid int64, t *Transaction) error {
 		if t.Source == "" {
 			t.Source = "manual"
 		}
-		res, err := s.DB.Exec(`INSERT INTO transactions(date,amount_cents,account_id,category_id,payee,notes,user_id,private,bill_id,created,external_id,source,transfer,business,txn_time,txn_type,txn_status,reversal,user_edited) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		res, err := s.DB.Exec(`INSERT INTO transactions(date,amount_cents,account_id,category_id,payee,notes,user_id,private,bill_id,created,external_id,source,transfer,business,txn_time,txn_type,txn_status,reversal,user_edited,absorbed_import,absorbed_email) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'','')`,
 			t.Date, t.AmountCents, nullID(t.AccountID), nullID(t.CategoryID), strings.TrimSpace(t.Payee), t.Notes, uid, b2i(t.Private), nullID(t.BillID), s.nowStr(), strings.TrimSpace(t.ExternalID), t.Source, b2i(t.Transfer), b2i(t.Business),
 			strings.TrimSpace(t.TxnTime), strings.TrimSpace(t.TxnType), strings.TrimSpace(t.TxnStatus), strings.TrimSpace(t.Reversal), b2i(t.UserEdited))
 		if err == nil {
@@ -365,6 +366,12 @@ func validClock(v string) bool {
 
 // DeleteTransaction removes a transaction (and un-pays a bill it paid).
 func (s *Store) DeleteTransaction(uid, id int64) error {
+	return s.deleteTransaction(uid, id, true)
+}
+
+// deleteTransaction with unpay=false keeps the bill paid: an import drops an authorization or a released hold
+// that way, because the real charge is another row.
+func (s *Store) deleteTransaction(uid, id int64, unpay bool) error {
 	var payee, date string
 	var amt, owner int64
 	var priv int
@@ -372,27 +379,40 @@ func (s *Store) DeleteTransaction(uid, id int64) error {
 		return ErrNotFound
 	}
 	label := fmt.Sprintf("%s %s %s", date, payee, FormatCents(amt))
-	return s.trashThen("transaction", label, owner, priv == 1, uid, []partQuery{
+	parts := []partQuery{
 		{"transactions", "id=? OR parent_id=?", []any{id, id}},
 		{"attachments", "transaction_id=?", []any{id}},
-	}, func() error {
-		if err := mustChange(s.DB.Exec(`DELETE FROM transactions WHERE id=?`, id)); err != nil {
+	}
+	payment := `UPDATE bill_payments SET transaction_id=NULL WHERE transaction_id=?`
+	if unpay {
+		parts = append(parts, partQuery{"bill_payments", "transaction_id=?", []any{id}})
+		payment = `DELETE FROM bill_payments WHERE transaction_id=?`
+	}
+	return s.trashThen("transaction", label, owner, priv == 1, uid, parts, func() error {
+		tx, err := s.DB.Begin()
+		if err != nil {
 			return err
 		}
-		s.DB.Exec(`UPDATE bill_payments SET transaction_id=NULL WHERE transaction_id=?`, id)
-		return nil
+		defer tx.Rollback()
+		if err := mustChange(tx.Exec(`DELETE FROM transactions WHERE id=?`, id)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(payment, id); err != nil {
+			return err
+		}
+		return tx.Commit()
 	})
 }
 
 // ---------- bills ----------
 
-const billCols = `id,name,amount_cents,category_id,account_id,start_date,freq,interval,until,autopay,remind_days,assigned_to,owner_id,private,url,notes,active`
+const billCols = `id,name,amount_cents,category_id,account_id,start_date,freq,interval,until,autopay,remind_days,assigned_to,owner_id,private,url,notes,active,open_dues`
 
 func scanBill(r interface{ Scan(...any) error }) (Bill, error) {
 	var b Bill
 	var cat, acc, asg sql.NullInt64
 	var ap, p, act int
-	err := r.Scan(&b.ID, &b.Name, &b.AmountCents, &cat, &acc, &b.StartDate, &b.Freq, &b.Interval, &b.Until, &ap, &b.RemindDays, &asg, &b.OwnerID, &p, &b.URL, &b.Notes, &act)
+	err := r.Scan(&b.ID, &b.Name, &b.AmountCents, &cat, &acc, &b.StartDate, &b.Freq, &b.Interval, &b.Until, &ap, &b.RemindDays, &asg, &b.OwnerID, &p, &b.URL, &b.Notes, &act, &b.openDues)
 	b.CategoryID, b.AccountID, b.AssignedTo = idPtr(cat), idPtr(acc), idPtr(asg)
 	b.Autopay, b.Private, b.Active = ap == 1, p == 1, act == 1
 	return b, err
@@ -507,7 +527,13 @@ func (s *Store) BillDues(uid int64, from, to time.Time) ([]BillDue, error) {
 			continue
 		}
 		seen := map[string]bool{}
-		for _, t := range Occurrences(st, b.Freq, b.Interval, b.Until, from, to) {
+		dates := Occurrences(st, b.Freq, b.Interval, b.Until, from, to)
+		for _, o := range strings.Split(b.openDues, ",") {
+			if t, err := ParseLocal(o); err == nil && t.Before(st) && !t.Before(from) && !t.After(to) {
+				dates = append(dates, t)
+			}
+		}
+		for _, t := range dates {
 			d := BillDue{BillID: b.ID, Name: b.Name, Date: t.Format(DateFmt), AmountCents: b.AmountCents, Autopay: b.Autopay, AssignedTo: b.AssignedTo, URL: b.URL}
 			if p, ok := paid[b.ID][d.Date]; ok {
 				d.Paid, d.PaidDate, d.PaidCents = true, p[0].(string), p[1].(int64)
@@ -535,19 +561,22 @@ func (s *Store) BillDues(uid int64, from, to time.Time) ([]BillDue, error) {
 
 // PayBill marks one due date paid. With record=true it also adds the expense transaction.
 func (s *Store) PayBill(uid, billID int64, occ, paidDate string, amount int64, record bool) error {
-	return s.payBill(uid, billID, occ, paidDate, amount, record, "manual", 0)
+	return s.payBill(uid, billID, occ, paidDate, amount, record, "manual", 0, false)
 }
 
 // LinkBillPayment marks a due date paid by an existing (imported or emailed) transaction.
 func (s *Store) LinkBillPayment(uid, billID int64, occ, paidDate string, amount, txID int64) error {
-	if err := s.payBill(uid, billID, occ, paidDate, amount, false, "", txID); err != nil {
+	if err := s.payBill(uid, billID, occ, paidDate, amount, false, "", txID, false); err != nil {
 		return err
 	}
 	_, err := s.DB.Exec(`UPDATE transactions SET bill_id=? WHERE id=?`, billID, txID)
 	return err
 }
 
-func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, record bool, source string, linkTx int64) error {
+var errAlreadyPaid = errors.New("this due date is already paid")
+
+// payBill with once=true changes nothing and returns errAlreadyPaid when the due date is paid already.
+func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, record bool, source string, linkTx int64, once bool) error {
 	b, err := s.GetBill(uid, billID)
 	if err != nil {
 		return err
@@ -560,6 +589,15 @@ func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, r
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if once {
+		var n int
+		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM bill_payments WHERE bill_id=? AND occ_date=?`, b.ID, occ).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return errAlreadyPaid
+		}
+	}
 	var txID any
 	if linkTx != 0 {
 		txID = linkTx
@@ -578,7 +616,7 @@ func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, r
 
 // RescheduleBill moves a bill's due dates after the paid due date occ: the next one becomes nextDue and later
 // ones follow the bill's repeat from there (a monthly bill moved to the 20th stays on the 20th). Payments
-// already made keep showing in the history.
+// already made keep showing in the history, and due dates before occ that were not paid stay open.
 func (s *Store) RescheduleBill(uid, billID int64, occ, nextDue string) error {
 	if _, err := time.Parse(DateFmt, nextDue); err != nil {
 		return errors.New("next due date must be YYYY-MM-DD")
@@ -593,7 +631,26 @@ func (s *Store) RescheduleBill(uid, billID int64, occ, nextDue string) error {
 	if b.Until != "" && b.Until < nextDue {
 		b.Until = nextDue
 	}
-	return mustChange(s.DB.Exec(`UPDATE bills SET start_date=?, until=? WHERE id=? AND `+visible, nextDue, b.Until, billID, uid))
+	last, err := time.Parse(DateFmt, occ)
+	if err != nil {
+		return errors.New("due date must be YYYY-MM-DD")
+	}
+	dues, err := s.BillDues(uid, time.Time{}, time.Date(last.Year(), last.Month(), last.Day()-1, 0, 0, 0, 0, time.Local))
+	if err != nil {
+		return err
+	}
+	open := []string{}
+	for _, d := range dues {
+		if d.BillID == billID && !d.Paid {
+			open = append(open, d.Date)
+		}
+	}
+	for _, o := range strings.Split(b.openDues, ",") { // paying one of the older dates keeps the later ones too
+		if o >= occ {
+			open = append(open, o)
+		}
+	}
+	return mustChange(s.DB.Exec(`UPDATE bills SET start_date=?, until=?, open_dues=? WHERE id=? AND `+visible, nextDue, b.Until, strings.Join(open, ","), billID, uid))
 }
 
 // UnpayBill clears a payment and deletes the transaction it created.

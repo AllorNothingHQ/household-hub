@@ -257,6 +257,17 @@ func (s *Store) RestoreTrash(u *User, id int64) (string, error) {
 	remap := map[string]map[int64]int64{} // table -> old id -> new id
 	for pi, p := range parts {
 		for _, row := range p.Rows {
+			if kind == "transaction" && p.Table == "bill_payments" {
+				// the bill may be gone or paid another way by now: then only the transaction comes back
+				var free int
+				if err := tx.QueryRow(`SELECT COUNT(*) FROM bills WHERE id=? AND NOT EXISTS(SELECT 1 FROM bill_payments WHERE bill_id=? AND occ_date=?)`,
+					numVal(row["bill_id"]), numVal(row["bill_id"]), row["occ_date"]).Scan(&free); err != nil {
+					return "", err
+				}
+				if free == 0 {
+					continue
+				}
+			}
 			oldID := numVal(row["id"])
 			// children follow a renumbered parent
 			for c, table := range fkTables {

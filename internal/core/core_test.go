@@ -261,7 +261,7 @@ func TestRescheduleOnPay(t *testing.T) {
 	for _, d := range dues {
 		got = append(got, d.Date+map[bool]string{true: " paid", false: ""}[d.Paid])
 	}
-	want := "[2026-11-05 paid 2026-12-18 2027-01-18]"
+	want := "[2026-10-05 2026-11-05 paid 2026-12-18 2027-01-18]" // October was never paid, so it stays open
 	if fmt.Sprint(got) != want {
 		t.Errorf("dues %v, want %s", got, want)
 	}
@@ -389,4 +389,147 @@ func TestCalendarAndICS(t *testing.T) {
 	if err != nil || !strings.Contains(ics, "SUMMARY:Bill: Water $45.00") || !strings.Contains(ics, "DTSTART;VALUE=DATE:20261127") {
 		t.Errorf("ics: %v\n%s", err, ics)
 	}
+}
+
+func TestAllDayRemindersOnTheDay(t *testing.T) {
+	s := newStore(t)
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	e := Event{Title: "Picture day", Start: "2026-11-25", AllDay: true, RemindMinutes: "0,15,60"}
+	if err := s.SaveEvent(mom.ID, &e); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSender{}
+	// all-day reminders count back from 08:00
+	for _, x := range []struct {
+		at   string
+		want int
+	}{{"2026-11-25T06:59", 0}, {"2026-11-25T07:00", 1}, {"2026-11-25T07:45", 1}, {"2026-11-25T08:00", 1}, {"2026-11-25T08:01", 0}, {"2026-11-26T08:00", 0}} {
+		now := at(x.at)
+		s.Now = func() time.Time { return now }
+		if n, err := s.RunReminders(now, f); err != nil || n != x.want {
+			t.Errorf("%s: sent %d %v, want %d", x.at, n, err, x.want)
+		}
+	}
+	if len(f.sent) > 0 && f.sent[0] != "mom|Picture day today" {
+		t.Errorf("sent %v", f.sent)
+	}
+}
+
+func TestDeletedPaymentUnpaysBill(t *testing.T) {
+	s := newStore(t)
+	s.Now = func() time.Time { return at("2026-11-20T10:00") }
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	b := Bill{Name: "Rent", AmountCents: 150000, StartDate: "2026-11-01", Freq: "monthly"}
+	s.SaveBill(mom.ID, &b)
+	due := func() BillDue {
+		t.Helper()
+		dues, _ := s.BillDues(mom.ID, at("2026-11-01"), at("2026-11-01"))
+		if len(dues) != 1 {
+			t.Fatalf("dues %+v", dues)
+		}
+		return dues[0]
+	}
+	del := func() int64 { // deletes the only transaction and returns its place in "recently deleted"
+		t.Helper()
+		txs, _ := s.ListTransactions(mom.ID, TxFilter{})
+		if len(txs) != 1 {
+			t.Fatalf("transactions %+v", txs)
+		}
+		if err := s.DeleteTransaction(mom.ID, txs[0].ID); err != nil {
+			t.Fatal(err)
+		}
+		tr, _ := s.ListTrash(mom)
+		return tr[0].ID
+	}
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "2026-11-02", 0, true)
+	id := del()
+	if d := due(); d.Paid || !d.Overdue {
+		t.Error("the bill stayed paid without its payment")
+	}
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Fatal(err)
+	}
+	if d := due(); !d.Paid || d.PaidDate != "2026-11-02" {
+		t.Errorf("restored payment does not pay the bill: %+v", d)
+	}
+	// paid again in the meantime: the expense comes back, the newer payment stays
+	id = del()
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "2026-11-19", 0, false)
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Errorf("restore after paying again: %v", err)
+	}
+	if d := due(); d.PaidDate != "2026-11-19" {
+		t.Errorf("newer payment lost: %+v", d)
+	}
+	// the bill is gone: the expense still comes back
+	s.UnpayBill(mom.ID, b.ID, "2026-11-01")
+	s.DB.Exec(`DELETE FROM transactions`)
+	s.PayBill(mom.ID, b.ID, "2026-11-01", "", 0, true)
+	id = del()
+	s.DeleteBill(mom.ID, b.ID)
+	if _, err := s.RestoreTrash(mom, id); err != nil {
+		t.Errorf("restore without the bill: %v", err)
+	}
+}
+
+func TestDecimalComma(t *testing.T) {
+	for in, want := range map[string]int64{"12,50": 1250, "-12,5": -1250, "(4,00)": -400, "1.234,56": 123456, "-1.234.567,89": -123456789, "1 234,56": 123456, "0,99": 99, ",99": 99,
+		"1,234": 123400, "1,234.56": 123456, "1,234,567": 123456700, "$1,234.5": 123450} {
+		if got, err := ParseCents(in); err != nil || got != want {
+			t.Errorf("%q: got %d %v want %d", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"1,234,56", "1.23,45"} {
+		if got, err := ParseCents(bad); err == nil {
+			t.Errorf("%q should fail, got %d", bad, got)
+		}
+	}
+	p, err := ParseStatement([]byte("Date;Description;Amount\n11/20/2026;Corner Shop;-12,50\n11/21/2026;Pay;1.234,56\n"), nil)
+	if err != nil || len(p.Rows) != 2 || p.Rows[0].AmountCents != -1250 || p.Rows[1].AmountCents != 123456 {
+		t.Errorf("semicolon file: %v %+v", err, p)
+	}
+}
+
+func TestRescheduleKeepsOlderUnpaid(t *testing.T) {
+	s := newStore(t)
+	s.Now = func() time.Time { return at("2026-11-20T10:00") }
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	b := Bill{Name: "Phone", AmountCents: 4500, StartDate: "2026-08-05", Freq: "monthly"}
+	s.SaveBill(mom.ID, &b)
+	list := func() string {
+		dues, _ := s.BillDues(mom.ID, at("2026-08-01"), at("2027-02-28"))
+		got := []string{}
+		for _, d := range dues {
+			got = append(got, d.Date[2:]+map[bool]string{true: " paid", false: ""}[d.Paid]+map[bool]string{true: " overdue", false: ""}[d.Overdue])
+		}
+		return strings.Join(got, ", ")
+	}
+	check := func(what, want string) {
+		t.Helper()
+		if got := list(); got != want {
+			t.Errorf("%s:\n got %s\nwant %s", what, got, want)
+		}
+	}
+	s.PayBill(mom.ID, b.ID, "2026-09-05", "", 0, false)
+	s.PayBill(mom.ID, b.ID, "2026-11-05", "", 0, false)
+	if err := s.RescheduleBill(mom.ID, b.ID, "2026-11-05", "2026-12-18"); err != nil {
+		t.Fatal(err)
+	}
+	check("moved once", "26-08-05 overdue, 26-09-05 paid, 26-10-05 overdue, 26-11-05 paid, 26-12-18, 27-01-18, 27-02-18")
+	// moved again, and an older one paid late
+	s.PayBill(mom.ID, b.ID, "2026-12-18", "", 0, false)
+	s.RescheduleBill(mom.ID, b.ID, "2026-12-18", "2027-01-25")
+	s.PayBill(mom.ID, b.ID, "2026-10-05", "", 0, false)
+	want := "26-08-05 overdue, 26-09-05 paid, 26-10-05 paid, 26-11-05 paid, 26-12-18 paid, 27-01-25, 27-02-25"
+	check("moved twice", want)
+	// editing the bill, or deleting and restoring it, keeps them too
+	e, _ := s.GetBill(mom.ID, b.ID)
+	e.Notes = "x"
+	s.SaveBill(mom.ID, &e)
+	s.DeleteBill(mom.ID, b.ID)
+	tr, _ := s.ListTrash(mom)
+	if _, err := s.RestoreTrash(mom, tr[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	check("restored", want)
 }

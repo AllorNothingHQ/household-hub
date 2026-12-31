@@ -499,6 +499,16 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 	}
 	it := &EmailItem{MailboxID: mailboxID, Received: e.Date.Format(time.RFC3339), Sender: trunc(e.From, 200), Recipient: trunc(e.To, 200), Subject: trunc(e.Subject, 300),
 		RuleID: p.RuleID, Kind: p.Kind, AmountCents: p.AmountCents, Payee: p.Payee, Ref: p.Ref, DueDate: p.DueDate, AccountID: p.AccountID, BillID: p.BillID, Note: p.Note}
+	// saved first and acted on after that: if saving fails, nothing was done yet and the next check can try again
+	res, err := s.DB.Exec(`INSERT OR IGNORE INTO email_items(mailbox_id,message_id,received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'review','not finished: check whether it was added already')`,
+		mailboxID, e.MessageID, it.Received, it.Sender, it.Recipient, it.Subject, nullID(it.RuleID), it.Kind, it.AmountCents, it.Payee, it.Ref, it.DueDate, nullID(it.AccountID), nullID(it.BillID))
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil // saved by another check in the meantime
+	}
+	it.ID, _ = res.LastInsertId()
 	uid := s.firstAdmin()
 	switch {
 	case p.Kind == "ignore":
@@ -507,16 +517,62 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 		it.Status = "preview"
 	case !p.Confident:
 		it.Status = "review"
+	case p.Kind == "bill_notice" && s.newAmount(it, bills) && !s.knownBillSender(e.From, *p.BillID, rules, p.RuleID):
+		it.Status, it.Note = "review", "new bill amount from a sender not known for this bill yet"
 	default:
 		s.applyItem(uid, it, p.CategoryID, send)
 	}
-	res, err := s.DB.Exec(`INSERT OR IGNORE INTO email_items(mailbox_id,message_id,received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		mailboxID, e.MessageID, it.Received, it.Sender, it.Recipient, it.Subject, nullID(it.RuleID), it.Kind, it.AmountCents, it.Payee, it.Ref, it.DueDate, nullID(it.AccountID), nullID(it.BillID), it.Status, nullID(it.TransactionID), it.Note)
-	if err != nil {
+	if _, err := s.DB.Exec(`UPDATE email_items SET status=?,transaction_id=?,note=? WHERE id=?`, it.Status, nullID(it.TransactionID), it.Note, it.ID); err != nil {
 		return nil, err
 	}
-	it.ID, _ = res.LastInsertId()
 	return it, nil
+}
+
+// newAmount: this notice would change the amount of its bill.
+func (s *Store) newAmount(it *EmailItem, bills []Bill) bool {
+	for _, b := range bills {
+		if b.ID == *it.BillID {
+			return it.AmountCents != b.AmountCents
+		}
+	}
+	return true
+}
+
+// senderAddress is the plain address of a From line with exactly one sender, else "". The shown name does not
+// count: anyone can write "GEICO" there.
+func senderAddress(from string) string {
+	from = strings.ToLower(strings.TrimSpace(from))
+	i := strings.Index(from, "<")
+	if i < 0 || strings.Count(from, "<") != 1 || !strings.HasSuffix(from, ">") {
+		return ""
+	}
+	return strings.TrimSpace(from[i+1 : len(from)-1])
+}
+
+// knownBillSender: a rule for this bill names the sender's address, or a person added an amount for this bill
+// from the same address before.
+func (s *Store) knownBillSender(from string, billID int64, rules []EmailRule, ruleID *int64) bool {
+	addr := senderAddress(from)
+	if addr == "" {
+		return false
+	}
+	for _, r := range rules {
+		if ruleID != nil && r.ID == *ruleID && r.BillID != nil && *r.BillID == billID && strings.TrimSpace(r.FromContains) != "" && containsAny(addr, r.FromContains) {
+			return true
+		}
+	}
+	rows, err := s.DB.Query(`SELECT DISTINCT sender FROM email_items WHERE approved=1 AND kind='bill_notice' AND bill_id=?`, billID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sender string
+		if rows.Scan(&sender) == nil && senderAddress(sender) == addr {
+			return true
+		}
+	}
+	return false
 }
 
 func trunc(s string, n int) string {
@@ -607,7 +663,7 @@ func (s *Store) applyItem(uid int64, it *EmailItem, categoryID *int64, send Send
 			amt = b.AmountCents
 		}
 		// record=false: the money itself shows up from the bank or PayPal side, so it is not counted twice
-		if err := s.payBill(uid, b.ID, best, date, amt, false, "", 0); err != nil {
+		if err := s.payBill(uid, b.ID, best, date, amt, false, "", 0, false); err != nil {
 			it.Status, it.Note = "review", err.Error()
 			return
 		}
@@ -615,12 +671,22 @@ func (s *Store) applyItem(uid int64, it *EmailItem, categoryID *int64, send Send
 	}
 }
 
+const emailItemCols = `id,COALESCE(mailbox_id,0),received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note`
+
+func scanEmailItem(row interface{ Scan(...any) error }) (EmailItem, error) {
+	var it EmailItem
+	var r, a, b, t sql.NullInt64
+	err := row.Scan(&it.ID, &it.MailboxID, &it.Received, &it.Sender, &it.Recipient, &it.Subject, &r, &it.Kind, &it.AmountCents, &it.Payee, &it.Ref, &it.DueDate, &a, &b, &it.Status, &t, &it.Note)
+	it.RuleID, it.AccountID, it.BillID, it.TransactionID = idPtr(r), idPtr(a), idPtr(b), idPtr(t)
+	return it, err
+}
+
 // ListEmailItems lists processed emails, newest first. status "" = all, "open" = review + preview.
 func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	q := `SELECT id,COALESCE(mailbox_id,0),received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note FROM email_items`
+	q := `SELECT ` + emailItemCols + ` FROM email_items`
 	args := []any{}
 	switch status {
 	case "":
@@ -637,12 +703,10 @@ func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 	defer rows.Close()
 	out := []EmailItem{}
 	for rows.Next() {
-		var it EmailItem
-		var r, a, b, t sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.MailboxID, &it.Received, &it.Sender, &it.Recipient, &it.Subject, &r, &it.Kind, &it.AmountCents, &it.Payee, &it.Ref, &it.DueDate, &a, &b, &it.Status, &t, &it.Note); err != nil {
+		it, err := scanEmailItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		it.RuleID, it.AccountID, it.BillID, it.TransactionID = idPtr(r), idPtr(a), idPtr(b), idPtr(t)
 		out = append(out, it)
 	}
 	return out, nil
@@ -650,19 +714,13 @@ func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 
 // ResolveEmailItem applies (with the user's corrections) or ignores a review/preview item.
 func (s *Store) ResolveEmailItem(uid, id int64, action string, fix EmailItem, categoryID *int64, send Sender) (*EmailItem, error) {
-	items, err := s.ListEmailItems("", 1000)
-	if err != nil {
+	item, err := scanEmailItem(s.DB.QueryRow(`SELECT `+emailItemCols+` FROM email_items WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
 		return nil, err
 	}
-	var it *EmailItem
-	for i := range items {
-		if items[i].ID == id {
-			it = &items[i]
-		}
-	}
-	if it == nil {
-		return nil, ErrNotFound
-	}
+	it := &item
 	if it.Status != "review" && it.Status != "preview" {
 		return nil, errors.New("already handled")
 	}
@@ -697,7 +755,7 @@ func (s *Store) ResolveEmailItem(uid, id int64, action string, fix EmailItem, ca
 	if it.Status == "review" {
 		return it, errors.New(it.Note)
 	}
-	_, err = s.DB.Exec(`UPDATE email_items SET kind=?,amount_cents=?,payee=?,account_id=?,bill_id=?,status=?,transaction_id=?,note=? WHERE id=?`,
+	_, err = s.DB.Exec(`UPDATE email_items SET kind=?,amount_cents=?,payee=?,account_id=?,bill_id=?,status=?,transaction_id=?,note=?,approved=1 WHERE id=?`,
 		it.Kind, it.AmountCents, it.Payee, nullID(it.AccountID), nullID(it.BillID), it.Status, nullID(it.TransactionID), it.Note, id)
 	return it, err
 }
@@ -749,10 +807,12 @@ func (s *Store) ScanMailbox(id int64, fetch MailFetcher, send Sender) (int, erro
 			continue
 		}
 		sort.Slice(msgs, func(i, j int) bool { return msgs[i].Date.Before(msgs[j].Date) })
+		var failed error
 		for i := range msgs {
 			it, err := s.ProcessEmail(id, m.Preview, &msgs[i], send)
 			if err != nil {
 				log.Printf("email %q: %v", msgs[i].Subject, err)
+				failed = err
 				continue
 			}
 			if it != nil {
@@ -761,6 +821,10 @@ func (s *Store) ScanMailbox(id int64, fetch MailFetcher, send Sender) (int, erro
 					review++
 				}
 			}
+		}
+		if failed != nil { // keep the old position: the next check reads these again (saved ones are skipped)
+			errs = append(errs, folder+": a message could not be saved: "+failed.Error())
+			continue
 		}
 		s.DB.Exec(`INSERT INTO mailbox_folders(mailbox_id,folder,uidvalidity,last_uid) VALUES(?,?,?,?)
 			ON CONFLICT(mailbox_id,folder) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`, id, folder, nv, nl)

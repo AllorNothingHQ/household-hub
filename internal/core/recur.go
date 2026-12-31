@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -107,9 +108,23 @@ func Occurrences(start time.Time, freq string, interval int, until string, from,
 	return out
 }
 
-// ParseCents reads "12", "12.5", "-1,234.56" or "$12.34" into cents.
+// a comma before the last 1 or 2 digits is a decimal comma ("12,50", "1.234,56"); before 3 digits it groups thousands
+var (
+	reCommaEnd     = regexp.MustCompile(`,\d{1,2}\)?$`)
+	reDecimalComma = regexp.MustCompile(`^([-(]?)(\d*|\d{1,3}(?:\.\d{3})+),(\d{1,2}\)?)$`)
+)
+
+// ParseCents reads "12", "12.5", "-1,234.56", "$12.34", "12,50" or "1.234,56" into cents.
 func ParseCents(s string) (int64, error) {
-	s = strings.TrimSpace(strings.NewReplacer("$", "", ",", "", " ", "").Replace(s))
+	s = strings.TrimSpace(strings.NewReplacer("$", "", " ", "").Replace(s))
+	if reCommaEnd.MatchString(s) {
+		m := reDecimalComma.FindStringSubmatch(s)
+		if m == nil {
+			return 0, fmt.Errorf("not an amount: %q", s)
+		}
+		s = m[1] + strings.ReplaceAll(m[2], ".", "") + "." + m[3]
+	}
+	s = strings.ReplaceAll(s, ",", "")
 	if s == "" {
 		return 0, nil
 	}

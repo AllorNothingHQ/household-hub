@@ -603,7 +603,8 @@ func (s *Store) NewActionToken(billID int64, occ string, userID int64) string {
 	return t
 }
 
-// UseActionToken runs a one-tap action. A used token answers "already done" and changes nothing.
+// UseActionToken runs a one-tap action. A used token, or a due date that was paid another way
+// in the meantime (in the app, by an import, by someone else's link), answers "already done" and changes nothing.
 func (s *Store) UseActionToken(t string) (string, error) {
 	var kind, occ, exp, used string
 	var bill, uid int64
@@ -625,7 +626,9 @@ func (s *Store) UseActionToken(t string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := s.PayBill(uid, bill, occ, "", 0, true); err != nil {
+	if err := s.payBill(uid, bill, occ, "", 0, true, "manual", 0, true); errors.Is(err, errAlreadyPaid) {
+		return "Already done.", nil
+	} else if err != nil {
 		return "", err
 	}
 	s.DB.Exec(`UPDATE action_tokens SET used=? WHERE token_hash=?`, s.nowStr(), hashToken(t))

@@ -272,3 +272,37 @@ func TestOffsiteCopy(t *testing.T) {
 		t.Error("missing folder not reported")
 	}
 }
+
+// The link in an old notification must not pay a due date a second time.
+func TestMarkPaidLinkAfterPayment(t *testing.T) {
+	s, u, acc := setupFin(t)
+	b := Bill{Name: "Water", AmountCents: 4000, StartDate: "2026-11-28", Freq: "monthly", AccountID: &acc}
+	s.SaveBill(u.ID, &b)
+	tok := s.NewActionToken(b.ID, "2026-11-28", u.ID)
+	s.PayBill(u.ID, b.ID, "2026-11-28", "", 0, true) // paid in the app
+	if msg, err := s.UseActionToken(tok); err != nil || msg != "Already done." {
+		t.Errorf("paid in the app: %q %v", msg, err)
+	}
+	if n := txCount(s, u.ID); n != 1 {
+		t.Errorf("%d expenses for one payment", n)
+	}
+	// an import paid the next one
+	tok = s.NewActionToken(b.ID, "2026-12-28", u.ID)
+	tx := Transaction{Date: "2026-12-27", AmountCents: -4000, AccountID: &acc, Payee: "WATER DEPT", ExternalID: "W1", Source: "import"}
+	s.AddImported(u.ID, &tx)
+	if msg, _ := s.UseActionToken(tok); msg != "Already done." || txCount(s, u.ID) != 2 {
+		t.Errorf("paid by import: %q, %d expenses", msg, txCount(s, u.ID))
+	}
+	// two people got a link for the same due date
+	t1, t2 := s.NewActionToken(b.ID, "2027-01-28", u.ID), s.NewActionToken(b.ID, "2027-01-28", u.ID)
+	s.UseActionToken(t1)
+	if msg, _ := s.UseActionToken(t2); msg != "Already done." || txCount(s, u.ID) != 3 {
+		t.Errorf("second link: %q, %d expenses", msg, txCount(s, u.ID))
+	}
+	// after Undo the due date is open again, and the link works
+	s.UnpayBill(u.ID, b.ID, "2026-11-28")
+	tok = s.NewActionToken(b.ID, "2026-11-28", u.ID)
+	if msg, err := s.UseActionToken(tok); err != nil || !strings.Contains(msg, "marked paid") {
+		t.Errorf("after undo: %q %v", msg, err)
+	}
+}

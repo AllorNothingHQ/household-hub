@@ -418,11 +418,49 @@ func (s *Store) LoadMapping(accountID int64) *Mapping {
 	return &m
 }
 
+// rowMatch keeps the rows of one statement file apart while they are matched with saved entries.
+type rowMatch struct {
+	ids   map[string]bool // every id in the file: an entry with one of these belongs to that row only
+	taken map[int64]bool  // entries a preview already gave to an earlier row (a real import records it)
+}
+
+func newRowMatch(p *Parsed) *rowMatch {
+	m := &rowMatch{ids: map[string]bool{}, taken: map[int64]bool{}}
+	for _, r := range p.Rows {
+		if r.ExternalID != "" {
+			m.ids[r.ExternalID] = true
+		}
+	}
+	return m
+}
+
+// absorbedColumn is where an entry remembers the row (from an import or an email) it stood for.
+func absorbedColumn(source string) string {
+	if source == "email" {
+		return "absorbed_email"
+	}
+	return "absorbed_import"
+}
+
+// absorb records that an entry stands for this imported row or email, so it cannot stand for a second one.
+func (s *Store) absorb(id int64, t *Transaction) error {
+	ext := t.ExternalID
+	if ext == "" {
+		ext = "-"
+	}
+	col := absorbedColumn(t.Source)
+	_, err := s.DB.Exec(`UPDATE transactions SET `+col+`=? WHERE id=? AND source<>? AND `+col+` IN ('','?')`, ext, id, t.Source)
+	return err
+}
+
 // findDuplicate looks for the same money movement already recorded: same external id, or (from another
-// source) same account, same amount, date within 3 days and no id of its own yet.
-func (s *Store) findDuplicate(accountID int64, t *Transaction) (id int64, exact bool) {
+// source) same account, same amount, date within 3 days and not yet used for another row of this source.
+// An entry saved before that was recorded ('?') counts as used when it carries an imported row's id, or for an
+// email when an email already points to it. m is nil for a single row.
+func (s *Store) findDuplicate(accountID int64, t *Transaction, m *rowMatch) (id int64, exact bool) {
 	if t.ExternalID != "" {
-		if s.DB.QueryRow(`SELECT id FROM transactions WHERE account_id=? AND external_id=?`, accountID, t.ExternalID).Scan(&id) == nil {
+		if s.DB.QueryRow(`SELECT id FROM transactions WHERE account_id=? AND (external_id=? OR absorbed_import=? OR absorbed_email=?)
+			ORDER BY external_id=? DESC LIMIT 1`, accountID, t.ExternalID, t.ExternalID, t.ExternalID, t.ExternalID).Scan(&id) == nil {
 			return id, true
 		}
 	}
@@ -430,30 +468,49 @@ func (s *Store) findDuplicate(accountID int64, t *Transaction) (id int64, exact 
 	if err != nil {
 		return 0, false
 	}
-	err = s.DB.QueryRow(`SELECT id FROM transactions WHERE account_id=? AND amount_cents=? AND date>=? AND date<=? AND source<>? AND (external_id='' OR source IN ('manual','autopay') OR ?='email')
-		ORDER BY abs(julianday(date)-julianday(?)) LIMIT 1`,
-		accountID, t.AmountCents, d.AddDate(0, 0, -3).Format(DateFmt), d.AddDate(0, 0, 3).Format(DateFmt), t.Source, t.Source, t.Date).Scan(&id)
+	free := `(absorbed_import='' OR (absorbed_import='?' AND (external_id=''
+		OR EXISTS(SELECT 1 FROM email_items e WHERE e.transaction_id=transactions.id AND e.ref=transactions.external_id))))`
+	if t.Source == "email" {
+		free = `(absorbed_email='' OR (absorbed_email='?' AND NOT EXISTS(SELECT 1 FROM email_items e WHERE e.transaction_id=transactions.id)))`
+	}
+	rows, err := s.DB.Query(`SELECT id,external_id FROM transactions WHERE account_id=? AND amount_cents=? AND date>=? AND date<=? AND source<>? AND (external_id='' OR source IN ('manual','autopay') OR ?='email')
+		AND `+free+` ORDER BY abs(julianday(date)-julianday(?)), id`,
+		accountID, t.AmountCents, d.AddDate(0, 0, -3).Format(DateFmt), d.AddDate(0, 0, 3).Format(DateFmt), t.Source, t.Source, t.Date)
 	if err != nil {
 		return 0, false
 	}
-	return id, false
+	defer rows.Close()
+	for rows.Next() {
+		var ext string
+		if rows.Scan(&id, &ext) != nil {
+			return 0, false
+		}
+		if m == nil || (!m.taken[id] && !m.ids[ext]) {
+			return id, false
+		}
+	}
+	return 0, false
 }
 
 // AddImported saves one imported or emailed transaction unless it is already there. It returns "added",
 // "duplicate" (same id already saved) or "matched" (an existing entry from another source was the same payment;
 // it gets this id so later imports also see it).
 func (s *Store) AddImported(uid int64, t *Transaction) (string, error) {
-	return s.addImported(uid, t, nil)
+	return s.addImported(uid, t, nil, nil)
 }
 
 // addImported is AddImported with a category guess, used only when no rule and no earlier entry decides.
-func (s *Store) addImported(uid int64, t *Transaction, guess *int64) (string, error) {
+func (s *Store) addImported(uid int64, t *Transaction, guess *int64, m *rowMatch) (string, error) {
 	if t.AccountID == nil {
 		return "", errors.New("pick an account")
 	}
 	s.mu.Lock()
-	id, exact := s.findDuplicate(*t.AccountID, t)
+	id, exact := s.findDuplicate(*t.AccountID, t, m)
 	if id != 0 {
+		if err := s.absorb(id, t); err != nil {
+			s.mu.Unlock()
+			return "", err
+		}
 		if !exact && t.ExternalID != "" {
 			s.DB.Exec(`UPDATE transactions SET external_id=? WHERE id=? AND external_id=''`, t.ExternalID, id)
 		}
@@ -498,7 +555,7 @@ func (s *Store) learnedCategory(payee string) *int64 {
 
 func words(s string) []string {
 	var out []string
-	for _, w := range regexp.MustCompile(`[a-z0-9]+`).FindAllString(strings.ToLower(s), -1) {
+	for _, w := range reToken.FindAllString(strings.ToLower(s), -1) {
 		if len(w) >= 3 {
 			out = append(out, w)
 		}
@@ -520,25 +577,65 @@ func strongWord(billName, payee string) bool {
 
 var genericBillWords = map[string]bool{"bills": true, "payment": true, "monthly": true, "yearly": true, "lease": true, "service": true, "account": true}
 
-// billMatches: the bill's name words all appear in the payee or notes ("Straight Talk" in "STRAIGHTTALK*AIRTIME").
+var reToken = regexp.MustCompile(`[a-z0-9]+`)
+
+// billMatches: the bill's name words are all whole words of the payee or notes, or the name is written there as one
+// word ("Straight Talk" in "STRAIGHTTALK*AIRTIME"). Part of a word is not enough ("Gas" in "VEGAS").
 func billMatches(billName, text string) bool {
-	t := strings.ToLower(text)
-	squashed := strings.NewReplacer(" ", "", "*", "", "-", "", ".", "").Replace(t)
 	ws := words(billName)
 	if len(ws) == 0 {
 		return false
 	}
+	toks := reToken.FindAllString(strings.ToLower(text), -1)
+	has := map[string]bool{}
+	for _, t := range toks {
+		has[t] = true
+	}
 	all := true
 	for _, w := range ws {
-		if !strings.Contains(t, w) {
-			all = false
+		all = all && has[w]
+	}
+	if all {
+		return true
+	}
+	for _, name := range []string{strings.Join(reToken.FindAllString(strings.ToLower(billName), -1), ""), strings.Join(ws, "")} {
+		for i := range toks {
+			run := ""
+			for j := i; j < len(toks) && len(run) < len(name); j++ {
+				run += toks[j]
+			}
+			if run == name {
+				return true
+			}
+		}
+		if len(ws) > 1 && len(name) >= 8 && strings.Contains(strings.Join(toks, ""), name) {
+			return true
 		}
 	}
-	return all || strings.Contains(squashed, strings.Join(ws, ""))
+	return false
+}
+
+// partMatches: every name word is long and part of a word in the payee ("Spotify" in "SPOTIFYUSA").
+// Only used together with the same amount.
+func partMatches(billName, payee string) bool {
+	p := strings.ToLower(payee)
+	ws := words(billName)
+	for _, w := range ws {
+		if len(w) < 5 || !strings.Contains(p, w) {
+			return false
+		}
+	}
+	return len(ws) > 0
+}
+
+// closeAmount: near enough to be the same bill with a new amount (60% to 167% of the old one).
+func closeAmount(old, now int64) bool {
+	r := float64(now) / float64(old)
+	return r >= 0.6 && r <= 1/0.6
 }
 
 // MatchBill marks the closest unpaid due date (within 7 days) of a bill whose name matches this charge as paid
-// by it. It returns the bill id or 0.
+// by it, and takes over a changed amount unless it is far from the old one. It returns the bill id or 0.
 func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	d, err := ParseLocal(t.Date)
 	if err != nil {
@@ -552,7 +649,7 @@ func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	}
 	var cs []cand
 	for _, b := range bills {
-		if !b.Active || !(billMatches(b.Name, t.Payee) || billMatches(b.Name, t.Notes)) {
+		if !b.Active || !(billMatches(b.Name, t.Payee) || billMatches(b.Name, t.Notes) || (b.AmountCents == abs(t.AmountCents) && partMatches(b.Name, t.Payee))) {
 			continue
 		}
 		if t.BillID != nil && *t.BillID != b.ID {
@@ -575,7 +672,7 @@ func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	if err := s.LinkBillPayment(uid, c.b.ID, c.occ, t.Date, abs(t.AmountCents), t.ID); err != nil {
 		return 0
 	}
-	if c.b.AmountCents != abs(t.AmountCents) && c.b.Freq != "once" { // the bill's amount changed: use the new one from now on
+	if c.b.AmountCents != abs(t.AmountCents) && c.b.Freq != "once" && (c.b.AmountCents == 0 || closeAmount(c.b.AmountCents, abs(t.AmountCents))) { // the bill's amount changed: use the new one from now on
 		s.DB.Exec(`UPDATE bills SET amount_cents=? WHERE id=?`, abs(t.AmountCents), c.b.ID)
 	}
 	return c.b.ID
@@ -593,6 +690,7 @@ func abs64f(f float64) float64 {
 func (s *Store) PreviewImport(accountID int64, p *Parsed) map[string]int {
 	counts := map[string]int{}
 	paypal := p.Format == "csv" && p.Mapping.Profile == "paypal"
+	m := newRowMatch(p)
 	for i := range p.Rows {
 		r := &p.Rows[i]
 		if r.Skip != "" {
@@ -607,7 +705,8 @@ func (s *Store) PreviewImport(accountID int64, p *Parsed) map[string]int {
 				r.Payee = t.Payee
 			}
 		}
-		id, exact := s.findDuplicate(accountID, &t)
+		id, exact := s.findDuplicate(accountID, &t, m)
+		m.taken[id] = true
 		switch {
 		case id != 0 && exact && paypal:
 			r.Status = "update"
@@ -629,6 +728,7 @@ func (s *Store) PreviewImport(accountID int64, p *Parsed) map[string]int {
 func (s *Store) CommitImport(uid, accountID int64, p *Parsed, private bool) (map[string]int, error) {
 	counts := map[string]int{}
 	paypal := p.Format == "csv" && p.Mapping.Profile == "paypal"
+	m := newRowMatch(p)
 	for _, r := range p.Rows {
 		if paypal && r.ExternalID != "" {
 			// a fee line split off by an older import
@@ -671,7 +771,7 @@ func (s *Store) CommitImport(uid, accountID int64, p *Parsed, private bool) (map
 				continue
 			}
 		}
-		st, err := s.addImported(uid, &t, guess)
+		st, err := s.addImported(uid, &t, guess, m)
 		if err != nil {
 			return counts, fmt.Errorf("line %d: %w", r.Line, err)
 		}
@@ -862,6 +962,9 @@ func (s *Store) updateImported(accountID int64, t *Transaction, guess *int64) (b
 	t.ID = id
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := s.absorb(id, t); err != nil {
+		return true, err
+	}
 	if _, err := s.DB.Exec(`UPDATE transactions SET txn_time=?,txn_type=?,txn_status=?,reversal=CASE WHEN reversal='' THEN ? ELSE reversal END WHERE id=?`,
 		t.TxnTime, t.TxnType, t.TxnStatus, t.Reversal, id); err != nil {
 		return true, err
@@ -907,7 +1010,7 @@ func (s *Store) removeImported(uid, accountID int64, externalID string) int {
 		accountID, externalID).Scan(&id) != nil {
 		return 0
 	}
-	if s.DeleteTransaction(uid, id) != nil {
+	if s.deleteTransaction(uid, id, false) != nil {
 		return 0
 	}
 	return 1
@@ -925,7 +1028,7 @@ func (s *Store) removeHold(uid, accountID int64, r ImportRow) bool {
 		accountID, -r.AmountCents, d.AddDate(0, 0, -30).Format(DateFmt), r.Date).Scan(&id) != nil {
 		return false
 	}
-	return s.DeleteTransaction(uid, id) == nil
+	return s.deleteTransaction(uid, id, false) == nil
 }
 
 // linkRefund writes the reversal note on the payment a refund or reversal undoes.
