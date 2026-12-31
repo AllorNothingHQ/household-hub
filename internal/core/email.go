@@ -671,12 +671,22 @@ func (s *Store) applyItem(uid int64, it *EmailItem, categoryID *int64, send Send
 	}
 }
 
+const emailItemCols = `id,COALESCE(mailbox_id,0),received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note`
+
+func scanEmailItem(row interface{ Scan(...any) error }) (EmailItem, error) {
+	var it EmailItem
+	var r, a, b, t sql.NullInt64
+	err := row.Scan(&it.ID, &it.MailboxID, &it.Received, &it.Sender, &it.Recipient, &it.Subject, &r, &it.Kind, &it.AmountCents, &it.Payee, &it.Ref, &it.DueDate, &a, &b, &it.Status, &t, &it.Note)
+	it.RuleID, it.AccountID, it.BillID, it.TransactionID = idPtr(r), idPtr(a), idPtr(b), idPtr(t)
+	return it, err
+}
+
 // ListEmailItems lists processed emails, newest first. status "" = all, "open" = review + preview.
 func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	q := `SELECT id,COALESCE(mailbox_id,0),received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note FROM email_items`
+	q := `SELECT ` + emailItemCols + ` FROM email_items`
 	args := []any{}
 	switch status {
 	case "":
@@ -693,12 +703,10 @@ func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 	defer rows.Close()
 	out := []EmailItem{}
 	for rows.Next() {
-		var it EmailItem
-		var r, a, b, t sql.NullInt64
-		if err := rows.Scan(&it.ID, &it.MailboxID, &it.Received, &it.Sender, &it.Recipient, &it.Subject, &r, &it.Kind, &it.AmountCents, &it.Payee, &it.Ref, &it.DueDate, &a, &b, &it.Status, &t, &it.Note); err != nil {
+		it, err := scanEmailItem(rows)
+		if err != nil {
 			return nil, err
 		}
-		it.RuleID, it.AccountID, it.BillID, it.TransactionID = idPtr(r), idPtr(a), idPtr(b), idPtr(t)
 		out = append(out, it)
 	}
 	return out, nil
@@ -706,19 +714,13 @@ func (s *Store) ListEmailItems(status string, limit int) ([]EmailItem, error) {
 
 // ResolveEmailItem applies (with the user's corrections) or ignores a review/preview item.
 func (s *Store) ResolveEmailItem(uid, id int64, action string, fix EmailItem, categoryID *int64, send Sender) (*EmailItem, error) {
-	items, err := s.ListEmailItems("", 1000)
-	if err != nil {
+	item, err := scanEmailItem(s.DB.QueryRow(`SELECT `+emailItemCols+` FROM email_items WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	} else if err != nil {
 		return nil, err
 	}
-	var it *EmailItem
-	for i := range items {
-		if items[i].ID == id {
-			it = &items[i]
-		}
-	}
-	if it == nil {
-		return nil, ErrNotFound
-	}
+	it := &item
 	if it.Status != "review" && it.Status != "preview" {
 		return nil, errors.New("already handled")
 	}

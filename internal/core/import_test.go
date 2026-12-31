@@ -602,3 +602,19 @@ func TestFailedEmailIsRetried(t *testing.T) {
 		s.DB.Exec(`UPDATE mailbox_folders SET last_uid=0`)
 	}
 }
+
+func TestOldReviewItemCanBeHandled(t *testing.T) {
+	s, u, _ := setupFin(t)
+	if _, err := s.DB.Exec(`WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM n WHERE i<1000)
+		INSERT INTO email_items(message_id,received,status,kind) SELECT '<i'||i||'>', CASE WHEN i=0 THEN '2026-01-01T00:00:00Z' ELSE '2026-11-01T00:00:00Z' END, 'review', 'transaction' FROM n`); err != nil {
+		t.Fatal(err)
+	}
+	var id int64
+	s.DB.QueryRow(`SELECT id FROM email_items WHERE message_id='<i0>'`).Scan(&id)
+	if it, err := s.ResolveEmailItem(u.ID, id, "ignore", EmailItem{}, nil, nil); err != nil || it.Status != "ignored" {
+		t.Errorf("%+v %v", it, err)
+	}
+	if _, err := s.ResolveEmailItem(u.ID, 999999, "ignore", EmailItem{}, nil, nil); err != ErrNotFound {
+		t.Errorf("missing item: %v", err)
+	}
+}
