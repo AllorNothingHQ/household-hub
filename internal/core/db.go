@@ -539,6 +539,8 @@ var migrations = []string{
 	ALTER TABLE transactions ADD COLUMN absorbed_email TEXT NOT NULL DEFAULT '?';`,
 	// 16: bill amounts a person added from Email review (that sender is then known for the bill)
 	`ALTER TABLE email_items ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;`,
+	// 17: unpaid due dates from before a bill's due dates were moved ("2026-10-05,2026-11-05")
+	`ALTER TABLE bills ADD COLUMN open_dues TEXT NOT NULL DEFAULT '';`,
 }
 
 // Open opens (and creates or migrates) the database at path.

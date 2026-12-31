@@ -261,7 +261,7 @@ func TestRescheduleOnPay(t *testing.T) {
 	for _, d := range dues {
 		got = append(got, d.Date+map[bool]string{true: " paid", false: ""}[d.Paid])
 	}
-	want := "[2026-11-05 paid 2026-12-18 2027-01-18]"
+	want := "[2026-10-05 2026-11-05 paid 2026-12-18 2027-01-18]" // October was never paid, so it stays open
 	if fmt.Sprint(got) != want {
 		t.Errorf("dues %v, want %s", got, want)
 	}
@@ -488,4 +488,48 @@ func TestDecimalComma(t *testing.T) {
 	if err != nil || len(p.Rows) != 2 || p.Rows[0].AmountCents != -1250 || p.Rows[1].AmountCents != 123456 {
 		t.Errorf("semicolon file: %v %+v", err, p)
 	}
+}
+
+func TestRescheduleKeepsOlderUnpaid(t *testing.T) {
+	s := newStore(t)
+	s.Now = func() time.Time { return at("2026-11-20T10:00") }
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	b := Bill{Name: "Phone", AmountCents: 4500, StartDate: "2026-08-05", Freq: "monthly"}
+	s.SaveBill(mom.ID, &b)
+	list := func() string {
+		dues, _ := s.BillDues(mom.ID, at("2026-08-01"), at("2027-02-28"))
+		got := []string{}
+		for _, d := range dues {
+			got = append(got, d.Date[2:]+map[bool]string{true: " paid", false: ""}[d.Paid]+map[bool]string{true: " overdue", false: ""}[d.Overdue])
+		}
+		return strings.Join(got, ", ")
+	}
+	check := func(what, want string) {
+		t.Helper()
+		if got := list(); got != want {
+			t.Errorf("%s:\n got %s\nwant %s", what, got, want)
+		}
+	}
+	s.PayBill(mom.ID, b.ID, "2026-09-05", "", 0, false)
+	s.PayBill(mom.ID, b.ID, "2026-11-05", "", 0, false)
+	if err := s.RescheduleBill(mom.ID, b.ID, "2026-11-05", "2026-12-18"); err != nil {
+		t.Fatal(err)
+	}
+	check("moved once", "26-08-05 overdue, 26-09-05 paid, 26-10-05 overdue, 26-11-05 paid, 26-12-18, 27-01-18, 27-02-18")
+	// moved again, and an older one paid late
+	s.PayBill(mom.ID, b.ID, "2026-12-18", "", 0, false)
+	s.RescheduleBill(mom.ID, b.ID, "2026-12-18", "2027-01-25")
+	s.PayBill(mom.ID, b.ID, "2026-10-05", "", 0, false)
+	want := "26-08-05 overdue, 26-09-05 paid, 26-10-05 paid, 26-11-05 paid, 26-12-18 paid, 27-01-25, 27-02-25"
+	check("moved twice", want)
+	// editing the bill, or deleting and restoring it, keeps them too
+	e, _ := s.GetBill(mom.ID, b.ID)
+	e.Notes = "x"
+	s.SaveBill(mom.ID, &e)
+	s.DeleteBill(mom.ID, b.ID)
+	tr, _ := s.ListTrash(mom)
+	if _, err := s.RestoreTrash(mom, tr[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	check("restored", want)
 }

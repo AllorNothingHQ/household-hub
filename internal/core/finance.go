@@ -85,6 +85,7 @@ type Bill struct {
 	URL         string `json:"url"`
 	Notes       string `json:"notes"`
 	Active      bool   `json:"active"`
+	openDues    string // unpaid due dates before StartDate, kept by RescheduleBill
 }
 
 // BillDue is one due date of a bill.
@@ -394,13 +395,13 @@ func (s *Store) DeleteTransaction(uid, id int64) error {
 
 // ---------- bills ----------
 
-const billCols = `id,name,amount_cents,category_id,account_id,start_date,freq,interval,until,autopay,remind_days,assigned_to,owner_id,private,url,notes,active`
+const billCols = `id,name,amount_cents,category_id,account_id,start_date,freq,interval,until,autopay,remind_days,assigned_to,owner_id,private,url,notes,active,open_dues`
 
 func scanBill(r interface{ Scan(...any) error }) (Bill, error) {
 	var b Bill
 	var cat, acc, asg sql.NullInt64
 	var ap, p, act int
-	err := r.Scan(&b.ID, &b.Name, &b.AmountCents, &cat, &acc, &b.StartDate, &b.Freq, &b.Interval, &b.Until, &ap, &b.RemindDays, &asg, &b.OwnerID, &p, &b.URL, &b.Notes, &act)
+	err := r.Scan(&b.ID, &b.Name, &b.AmountCents, &cat, &acc, &b.StartDate, &b.Freq, &b.Interval, &b.Until, &ap, &b.RemindDays, &asg, &b.OwnerID, &p, &b.URL, &b.Notes, &act, &b.openDues)
 	b.CategoryID, b.AccountID, b.AssignedTo = idPtr(cat), idPtr(acc), idPtr(asg)
 	b.Autopay, b.Private, b.Active = ap == 1, p == 1, act == 1
 	return b, err
@@ -515,7 +516,13 @@ func (s *Store) BillDues(uid int64, from, to time.Time) ([]BillDue, error) {
 			continue
 		}
 		seen := map[string]bool{}
-		for _, t := range Occurrences(st, b.Freq, b.Interval, b.Until, from, to) {
+		dates := Occurrences(st, b.Freq, b.Interval, b.Until, from, to)
+		for _, o := range strings.Split(b.openDues, ",") {
+			if t, err := ParseLocal(o); err == nil && t.Before(st) && !t.Before(from) && !t.After(to) {
+				dates = append(dates, t)
+			}
+		}
+		for _, t := range dates {
 			d := BillDue{BillID: b.ID, Name: b.Name, Date: t.Format(DateFmt), AmountCents: b.AmountCents, Autopay: b.Autopay, AssignedTo: b.AssignedTo, URL: b.URL}
 			if p, ok := paid[b.ID][d.Date]; ok {
 				d.Paid, d.PaidDate, d.PaidCents = true, p[0].(string), p[1].(int64)
@@ -598,7 +605,7 @@ func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, r
 
 // RescheduleBill moves a bill's due dates after the paid due date occ: the next one becomes nextDue and later
 // ones follow the bill's repeat from there (a monthly bill moved to the 20th stays on the 20th). Payments
-// already made keep showing in the history.
+// already made keep showing in the history, and due dates before occ that were not paid stay open.
 func (s *Store) RescheduleBill(uid, billID int64, occ, nextDue string) error {
 	if _, err := time.Parse(DateFmt, nextDue); err != nil {
 		return errors.New("next due date must be YYYY-MM-DD")
@@ -613,7 +620,26 @@ func (s *Store) RescheduleBill(uid, billID int64, occ, nextDue string) error {
 	if b.Until != "" && b.Until < nextDue {
 		b.Until = nextDue
 	}
-	return mustChange(s.DB.Exec(`UPDATE bills SET start_date=?, until=? WHERE id=? AND `+visible, nextDue, b.Until, billID, uid))
+	last, err := time.Parse(DateFmt, occ)
+	if err != nil {
+		return errors.New("due date must be YYYY-MM-DD")
+	}
+	dues, err := s.BillDues(uid, time.Time{}, time.Date(last.Year(), last.Month(), last.Day()-1, 0, 0, 0, 0, time.Local))
+	if err != nil {
+		return err
+	}
+	open := []string{}
+	for _, d := range dues {
+		if d.BillID == billID && !d.Paid {
+			open = append(open, d.Date)
+		}
+	}
+	for _, o := range strings.Split(b.openDues, ",") { // paying one of the older dates keeps the later ones too
+		if o >= occ {
+			open = append(open, o)
+		}
+	}
+	return mustChange(s.DB.Exec(`UPDATE bills SET start_date=?, until=?, open_dues=? WHERE id=? AND `+visible, nextDue, b.Until, strings.Join(open, ","), billID, uid))
 }
 
 // UnpayBill clears a payment and deletes the transaction it created.
