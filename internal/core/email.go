@@ -499,6 +499,16 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 	}
 	it := &EmailItem{MailboxID: mailboxID, Received: e.Date.Format(time.RFC3339), Sender: trunc(e.From, 200), Recipient: trunc(e.To, 200), Subject: trunc(e.Subject, 300),
 		RuleID: p.RuleID, Kind: p.Kind, AmountCents: p.AmountCents, Payee: p.Payee, Ref: p.Ref, DueDate: p.DueDate, AccountID: p.AccountID, BillID: p.BillID, Note: p.Note}
+	// saved first and acted on after that: if saving fails, nothing was done yet and the next check can try again
+	res, err := s.DB.Exec(`INSERT OR IGNORE INTO email_items(mailbox_id,message_id,received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,'review','not finished: check whether it was added already')`,
+		mailboxID, e.MessageID, it.Received, it.Sender, it.Recipient, it.Subject, nullID(it.RuleID), it.Kind, it.AmountCents, it.Payee, it.Ref, it.DueDate, nullID(it.AccountID), nullID(it.BillID))
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, nil // saved by another check in the meantime
+	}
+	it.ID, _ = res.LastInsertId()
 	uid := s.firstAdmin()
 	switch {
 	case p.Kind == "ignore":
@@ -512,12 +522,9 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 	default:
 		s.applyItem(uid, it, p.CategoryID, send)
 	}
-	res, err := s.DB.Exec(`INSERT OR IGNORE INTO email_items(mailbox_id,message_id,received,sender,recipient,subject,rule_id,kind,amount_cents,payee,ref,due_date,account_id,bill_id,status,transaction_id,note) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		mailboxID, e.MessageID, it.Received, it.Sender, it.Recipient, it.Subject, nullID(it.RuleID), it.Kind, it.AmountCents, it.Payee, it.Ref, it.DueDate, nullID(it.AccountID), nullID(it.BillID), it.Status, nullID(it.TransactionID), it.Note)
-	if err != nil {
+	if _, err := s.DB.Exec(`UPDATE email_items SET status=?,transaction_id=?,note=? WHERE id=?`, it.Status, nullID(it.TransactionID), it.Note, it.ID); err != nil {
 		return nil, err
 	}
-	it.ID, _ = res.LastInsertId()
 	return it, nil
 }
 
@@ -798,10 +805,12 @@ func (s *Store) ScanMailbox(id int64, fetch MailFetcher, send Sender) (int, erro
 			continue
 		}
 		sort.Slice(msgs, func(i, j int) bool { return msgs[i].Date.Before(msgs[j].Date) })
+		var failed error
 		for i := range msgs {
 			it, err := s.ProcessEmail(id, m.Preview, &msgs[i], send)
 			if err != nil {
 				log.Printf("email %q: %v", msgs[i].Subject, err)
+				failed = err
 				continue
 			}
 			if it != nil {
@@ -810,6 +819,10 @@ func (s *Store) ScanMailbox(id int64, fetch MailFetcher, send Sender) (int, erro
 					review++
 				}
 			}
+		}
+		if failed != nil { // keep the old position: the next check reads these again (saved ones are skipped)
+			errs = append(errs, folder+": a message could not be saved: "+failed.Error())
+			continue
 		}
 		s.DB.Exec(`INSERT INTO mailbox_folders(mailbox_id,folder,uidvalidity,last_uid) VALUES(?,?,?,?)
 			ON CONFLICT(mailbox_id,folder) DO UPDATE SET uidvalidity=excluded.uidvalidity, last_uid=excluded.last_uid`, id, folder, nv, nl)

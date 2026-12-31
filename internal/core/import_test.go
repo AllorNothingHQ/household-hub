@@ -565,3 +565,40 @@ func TestBillAmountFromUnknownSenderWaits(t *testing.T) {
 	check("rule", notice("GEICO <no-reply@geico-mail.example>", "160.00"), "applied", 16000)
 	check("rule, name only", notice("geico-mail <pay@scam.example>", "995.00"), "review", 16000)
 }
+
+// A message that could not be saved is read again on the next check, and is then counted once.
+func TestFailedEmailIsRetried(t *testing.T) {
+	s, u, acc := setupFin(t)
+	m := Mailbox{Label: "Bills", Host: "imap.example.test", Username: "b@example.test", Secret: "pw", Folder: "INBOX", Enabled: true}
+	if err := s.SaveMailbox(&m); err != nil {
+		t.Fatal(err)
+	}
+	s.SaveRule(&EmailRule{Name: "Card", FromContains: "card.example", Kind: "transaction", AccountID: &acc, Enabled: true})
+	card := func(id, amount string) Email {
+		return Email{MessageID: id, From: "Card <alerts@card.example>", Subject: "You spent $" + amount + " at Shop", Date: at("2026-11-24T15:00")}
+	}
+	box := []Email{card("<c1>", "3.00"), card("<c2>", "4.00")} // no transaction ids; message n has uid n
+	fetch := func(mb Mailbox, secret string, uv, last uint32) ([]Email, uint32, uint32, error) {
+		return append([]Email{}, box[last:]...), 5, uint32(len(box)), nil
+	}
+	for _, stop := range []string{"INSERT", "UPDATE"} {
+		if _, err := s.DB.Exec(`CREATE TRIGGER fail_mail BEFORE ` + stop + ` ON email_items WHEN NEW.message_id='<c1>' BEGIN SELECT RAISE(ABORT,'disk trouble'); END`); err != nil {
+			t.Fatal(err)
+		}
+		s.ScanMailbox(m.ID, fetch, nil)
+		if mbs, _ := s.ListMailboxes(); stop == "INSERT" && !strings.Contains(mbs[0].LastError, "disk trouble") {
+			t.Errorf("problem not shown: %q", mbs[0].LastError)
+		}
+		s.DB.Exec(`DROP TRIGGER fail_mail`)
+		s.ScanMailbox(m.ID, fetch, nil)
+		if n := txCount(s, u.ID); n != 2 {
+			t.Errorf("after a failed %s and a retry: %d transactions, want 2", stop, n)
+		}
+		if items, _ := s.ListEmailItems("", 10); len(items) != 2 {
+			t.Errorf("after a failed %s and a retry: %d emails listed, want 2", stop, len(items))
+		}
+		s.DB.Exec(`DELETE FROM email_items`)
+		s.DB.Exec(`DELETE FROM transactions`)
+		s.DB.Exec(`UPDATE mailbox_folders SET last_uid=0`)
+	}
+}
