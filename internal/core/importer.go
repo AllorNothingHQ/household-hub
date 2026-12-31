@@ -555,7 +555,7 @@ func (s *Store) learnedCategory(payee string) *int64 {
 
 func words(s string) []string {
 	var out []string
-	for _, w := range regexp.MustCompile(`[a-z0-9]+`).FindAllString(strings.ToLower(s), -1) {
+	for _, w := range reToken.FindAllString(strings.ToLower(s), -1) {
 		if len(w) >= 3 {
 			out = append(out, w)
 		}
@@ -577,25 +577,65 @@ func strongWord(billName, payee string) bool {
 
 var genericBillWords = map[string]bool{"bills": true, "payment": true, "monthly": true, "yearly": true, "lease": true, "service": true, "account": true}
 
-// billMatches: the bill's name words all appear in the payee or notes ("Straight Talk" in "STRAIGHTTALK*AIRTIME").
+var reToken = regexp.MustCompile(`[a-z0-9]+`)
+
+// billMatches: the bill's name words are all whole words of the payee or notes, or the name is written there as one
+// word ("Straight Talk" in "STRAIGHTTALK*AIRTIME"). Part of a word is not enough ("Gas" in "VEGAS").
 func billMatches(billName, text string) bool {
-	t := strings.ToLower(text)
-	squashed := strings.NewReplacer(" ", "", "*", "", "-", "", ".", "").Replace(t)
 	ws := words(billName)
 	if len(ws) == 0 {
 		return false
 	}
+	toks := reToken.FindAllString(strings.ToLower(text), -1)
+	has := map[string]bool{}
+	for _, t := range toks {
+		has[t] = true
+	}
 	all := true
 	for _, w := range ws {
-		if !strings.Contains(t, w) {
-			all = false
+		all = all && has[w]
+	}
+	if all {
+		return true
+	}
+	for _, name := range []string{strings.Join(reToken.FindAllString(strings.ToLower(billName), -1), ""), strings.Join(ws, "")} {
+		for i := range toks {
+			run := ""
+			for j := i; j < len(toks) && len(run) < len(name); j++ {
+				run += toks[j]
+			}
+			if run == name {
+				return true
+			}
+		}
+		if len(ws) > 1 && len(name) >= 8 && strings.Contains(strings.Join(toks, ""), name) {
+			return true
 		}
 	}
-	return all || strings.Contains(squashed, strings.Join(ws, ""))
+	return false
+}
+
+// partMatches: every name word is long and part of a word in the payee ("Spotify" in "SPOTIFYUSA").
+// Only used together with the same amount.
+func partMatches(billName, payee string) bool {
+	p := strings.ToLower(payee)
+	ws := words(billName)
+	for _, w := range ws {
+		if len(w) < 5 || !strings.Contains(p, w) {
+			return false
+		}
+	}
+	return len(ws) > 0
+}
+
+// closeAmount: near enough to be the same bill with a new amount (not 40% off or more).
+func closeAmount(old, now int64) bool {
+	r := float64(now) / float64(old)
+	return r >= 0.6 && r <= 1/0.6
 }
 
 // MatchBill marks the closest unpaid due date (within 7 days) of a bill whose name matches this charge as paid
-// by it. It returns the bill id or 0.
+// by it, and takes over a changed amount unless it is far from the old one. It returns the bill id or 0.
 func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	d, err := ParseLocal(t.Date)
 	if err != nil {
@@ -609,7 +649,7 @@ func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	}
 	var cs []cand
 	for _, b := range bills {
-		if !b.Active || !(billMatches(b.Name, t.Payee) || billMatches(b.Name, t.Notes)) {
+		if !b.Active || !(billMatches(b.Name, t.Payee) || billMatches(b.Name, t.Notes) || (b.AmountCents == abs(t.AmountCents) && partMatches(b.Name, t.Payee))) {
 			continue
 		}
 		if t.BillID != nil && *t.BillID != b.ID {
@@ -632,7 +672,7 @@ func (s *Store) MatchBill(uid int64, t *Transaction) int64 {
 	if err := s.LinkBillPayment(uid, c.b.ID, c.occ, t.Date, abs(t.AmountCents), t.ID); err != nil {
 		return 0
 	}
-	if c.b.AmountCents != abs(t.AmountCents) && c.b.Freq != "once" { // the bill's amount changed: use the new one from now on
+	if c.b.AmountCents != abs(t.AmountCents) && c.b.Freq != "once" && (c.b.AmountCents == 0 || closeAmount(c.b.AmountCents, abs(t.AmountCents))) { // the bill's amount changed: use the new one from now on
 		s.DB.Exec(`UPDATE bills SET amount_cents=? WHERE id=?`, abs(t.AmountCents), c.b.ID)
 	}
 	return c.b.ID

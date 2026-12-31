@@ -454,3 +454,65 @@ func TestPayPalPairIsWalletTransfer(t *testing.T) {
 	check("1PR00000000000002", true)
 	check("1PR00000000000003", false)
 }
+
+func TestBillNameMatchesWholeWords(t *testing.T) {
+	for _, x := range []struct {
+		bill, text string
+		want       bool
+	}{
+		{"Gas", "VEGAS GIFT SHOP", false},
+		{"Gas", "LAS VEGAS", false},
+		{"Rent", "CURRENT TRENDS", false},
+		{"Gas", "CITY GAS CO", true},
+		{"Straight Talk", "STRAIGHTTALK*AIRTIME", true},
+		{"Straight Talk", "billing@mail.straighttalk.example", true},
+		{"T-Mobile", "TMOBILE*AUTO PAY", true},
+		{"Sam's Club", "SAMSCLUB #1234", true},
+		{"Netflix", "NETFLIX.COM 866-000-0000", true},
+	} {
+		if got := billMatches(x.bill, x.text); got != x.want {
+			t.Errorf("%q in %q: %v", x.bill, x.text, got)
+		}
+	}
+}
+
+func TestMatchBillKeepsAmount(t *testing.T) {
+	s, u, acc := setupFin(t)
+	gas := Bill{Name: "Gas", AmountCents: 6000, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	music := Bill{Name: "Tunebox", AmountCents: 1099, StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	unknown := Bill{Name: "Water", StartDate: "2026-11-20", Freq: "monthly", AccountID: &acc}
+	for _, b := range []*Bill{&gas, &music, &unknown} {
+		s.SaveBill(u.ID, b)
+	}
+	paid := func(id int64, date string) bool {
+		dues, _ := s.BillDues(u.ID, at(date), at(date))
+		for _, d := range dues {
+			if d.BillID == id {
+				return d.Paid
+			}
+		}
+		t.Fatalf("no due date %s", date)
+		return false
+	}
+	for _, x := range []struct {
+		date, payee string
+		cents       int64
+		bill        *Bill
+		due         string
+		paid        bool
+		amount      int64
+	}{
+		{"2026-11-20", "VEGAS GIFT SHOP", -12000, &gas, "2026-11-20", false, 6000},
+		{"2026-11-21", "CITY GAS CO", -45000, &gas, "2026-11-20", true, 6000}, // paid, but far off: the bill keeps its amount
+		{"2026-12-20", "CITY GAS CO", -7500, &gas, "2026-12-20", true, 7500},  // a normal change
+		{"2026-11-20", "TUNEBOXUSA", -2500, &music, "2026-11-20", false, 1099},
+		{"2026-11-21", "TUNEBOXUSA", -1099, &music, "2026-11-20", true, 1099}, // part of a word: only with the same amount
+		{"2026-11-20", "WATER DEPT", -3300, &unknown, "2026-11-20", true, 3300},
+	} {
+		addTx(s, u.ID, acc, x.date, x.cents, x.payee)
+		b, _ := s.GetBill(u.ID, x.bill.ID)
+		if got := paid(x.bill.ID, x.due); got != x.paid || b.AmountCents != x.amount {
+			t.Errorf("%s %s: paid %v amount %d, want %v %d", x.payee, x.date, got, b.AmountCents, x.paid, x.amount)
+		}
+	}
+}
