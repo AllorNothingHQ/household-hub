@@ -628,7 +628,7 @@ func partMatches(billName, payee string) bool {
 	return len(ws) > 0
 }
 
-// closeAmount: near enough to be the same bill with a new amount (not 40% off or more).
+// closeAmount: near enough to be the same bill with a new amount (60% to 167% of the old one).
 func closeAmount(old, now int64) bool {
 	r := float64(now) / float64(old)
 	return r >= 0.6 && r <= 1/0.6
