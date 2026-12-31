@@ -390,3 +390,27 @@ func TestCalendarAndICS(t *testing.T) {
 		t.Errorf("ics: %v\n%s", err, ics)
 	}
 }
+
+func TestAllDayRemindersOnTheDay(t *testing.T) {
+	s := newStore(t)
+	mom, _ := s.CreateUser("mom", "Mom", "password1234", RoleAdmin, "")
+	e := Event{Title: "Picture day", Start: "2026-11-25", AllDay: true, RemindMinutes: "0,15,60"}
+	if err := s.SaveEvent(mom.ID, &e); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeSender{}
+	// all-day reminders count back from 08:00
+	for _, x := range []struct {
+		at   string
+		want int
+	}{{"2026-11-25T06:59", 0}, {"2026-11-25T07:00", 1}, {"2026-11-25T07:45", 1}, {"2026-11-25T08:00", 1}, {"2026-11-25T08:01", 0}, {"2026-11-26T08:00", 0}} {
+		now := at(x.at)
+		s.Now = func() time.Time { return now }
+		if n, err := s.RunReminders(now, f); err != nil || n != x.want {
+			t.Errorf("%s: sent %d %v, want %d", x.at, n, err, x.want)
+		}
+	}
+	if len(f.sent) > 0 && f.sent[0] != "mom|Picture day today" {
+		t.Errorf("sent %v", f.sent)
+	}
+}

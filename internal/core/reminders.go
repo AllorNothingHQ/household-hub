@@ -242,6 +242,9 @@ func (s *Store) RunReminders(now time.Time, send Sender) (int, error) {
 			}
 		}
 		from := now.Add(-eventGrace)
+		if e.AllDay { // dated 00:00, but its reminders count back from allday_remind_hour later that day
+			from = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+		}
 		to := now.Add(time.Duration(maxLead)*time.Minute + 24*time.Hour)
 		st, err := ParseLocal(e.Start)
 		if err != nil {
