@@ -227,8 +227,11 @@ func TestEmailPreviewAndBills(t *testing.T) {
 	}
 	notice.MessageID = "<g2>"
 	it, _ = s.ProcessEmail(1, false, notice, f)
-	if it.Status != "applied" {
-		t.Fatalf("notice %+v", it)
+	if b, _ := s.GetBill(u.ID, g.ID); it.Status != "review" || b.AmountCents != 13000 { // sender not known for this bill yet
+		t.Fatalf("notice %+v, amount %d", it, b.AmountCents)
+	}
+	if it, err := s.ResolveEmailItem(u.ID, it.ID, "apply", EmailItem{}, nil, f); err != nil || it.Status != "applied" {
+		t.Fatalf("approve %+v %v", it, err)
 	}
 	if b, _ := s.GetBill(u.ID, g.ID); b.AmountCents != 14250 {
 		t.Errorf("bill amount %d", b.AmountCents)
@@ -515,4 +518,50 @@ func TestMatchBillKeepsAmount(t *testing.T) {
 			t.Errorf("%s %s: paid %v amount %d, want %v %d", x.payee, x.date, got, b.AmountCents, x.paid, x.amount)
 		}
 	}
+}
+
+func TestBillAmountFromUnknownSenderWaits(t *testing.T) {
+	s, u, acc := setupFin(t)
+	b := Bill{Name: "GEICO", AmountCents: 13000, StartDate: "2026-12-05", Freq: "monthly", AccountID: &acc}
+	other := Bill{Name: "Water", AmountCents: 4000, StartDate: "2026-12-05", Freq: "monthly", AccountID: &acc}
+	s.SaveBill(u.ID, &b)
+	s.SaveBill(u.ID, &other)
+	n := 0
+	notice := func(from, amount string) *EmailItem {
+		t.Helper()
+		n++
+		it, err := s.ProcessEmail(1, false, &Email{MessageID: "<k" + string(rune('a'+n)) + ">", From: from, Subject: "Your GEICO bill is ready", Date: at("2026-11-24T08:00"),
+			Body: "Amount due: $" + amount + "\nDue date: December 5, 2026"}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return it
+	}
+	check := func(what string, it *EmailItem, status string, amount int64) {
+		t.Helper()
+		got, _ := s.GetBill(u.ID, b.ID)
+		if it.Status != status || got.AmountCents != amount {
+			t.Errorf("%s: %s (%s), bill amount %d, want %s %d", what, it.Status, it.Note, got.AmountCents, status, amount)
+		}
+	}
+	check("unknown sender", notice("GEICO <pay@scam.example>", "999.00"), "review", 13000)
+	// the same amount changes nothing, and earns no trust
+	check("same amount", notice("GEICO <pay@scam.example>", "130.00"), "applied", 13000)
+	check("unknown sender again", notice("GEICO <pay@scam.example>", "998.00"), "review", 13000)
+	// a person approves the real one: from then on that address is known for this bill
+	it := notice("GEICO <billing@geico.example>", "142.50")
+	check("first real one", it, "review", 13000)
+	res, err := s.ResolveEmailItem(u.ID, it.ID, "apply", EmailItem{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("approved", res, "applied", 14250)
+	check("known address", notice("GEICO <BILLING@geico.example>", "150.00"), "applied", 15000)
+	check("two senders", notice("X <pay@scam.example>, GEICO <billing@geico.example>", "997.00"), "review", 15000)
+	check("address in the name", notice("billing@geico.example <pay@scam.example>", "996.00"), "review", 15000)
+	// a rule with a sender and this bill also makes the sender known; the shown name does not count
+	s.SaveRule(&EmailRule{Name: "Other bill", FromContains: "mail.example", SubjectContains: "water", Kind: "bill_notice", BillID: &other.ID, Enabled: true})
+	s.SaveRule(&EmailRule{Name: "Geico", FromContains: "geico-mail", Kind: "bill_notice", BillID: &b.ID, Enabled: true})
+	check("rule", notice("GEICO <no-reply@geico-mail.example>", "160.00"), "applied", 16000)
+	check("rule, name only", notice("geico-mail <pay@scam.example>", "995.00"), "review", 16000)
 }

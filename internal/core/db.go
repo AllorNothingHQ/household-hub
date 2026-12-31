@@ -537,6 +537,8 @@ var migrations = []string{
 	// '?' = saved before this was recorded; see findDuplicate)
 	`ALTER TABLE transactions ADD COLUMN absorbed_import TEXT NOT NULL DEFAULT '?';
 	ALTER TABLE transactions ADD COLUMN absorbed_email TEXT NOT NULL DEFAULT '?';`,
+	// 16: bill amounts a person added from Email review (that sender is then known for the bill)
+	`ALTER TABLE email_items ADD COLUMN approved INTEGER NOT NULL DEFAULT 0;`,
 }
 
 // Open opens (and creates or migrates) the database at path.

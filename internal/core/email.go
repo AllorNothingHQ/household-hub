@@ -507,6 +507,8 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 		it.Status = "preview"
 	case !p.Confident:
 		it.Status = "review"
+	case p.Kind == "bill_notice" && s.newAmount(it, bills) && !s.knownBillSender(e.From, *p.BillID, rules, p.RuleID):
+		it.Status, it.Note = "review", "new bill amount from a sender not known for this bill yet"
 	default:
 		s.applyItem(uid, it, p.CategoryID, send)
 	}
@@ -517,6 +519,53 @@ func (s *Store) ProcessEmail(mailboxID int64, preview bool, e *Email, send Sende
 	}
 	it.ID, _ = res.LastInsertId()
 	return it, nil
+}
+
+// newAmount: this notice would change the amount of its bill.
+func (s *Store) newAmount(it *EmailItem, bills []Bill) bool {
+	for _, b := range bills {
+		if b.ID == *it.BillID {
+			return it.AmountCents != b.AmountCents
+		}
+	}
+	return true
+}
+
+// senderAddress is the plain address of a From line with exactly one sender, else "". The shown name does not
+// count: anyone can write "GEICO" there.
+func senderAddress(from string) string {
+	from = strings.ToLower(strings.TrimSpace(from))
+	i := strings.Index(from, "<")
+	if i < 0 || strings.Count(from, "<") != 1 || !strings.HasSuffix(from, ">") {
+		return ""
+	}
+	return strings.TrimSpace(from[i+1 : len(from)-1])
+}
+
+// knownBillSender: a rule for this bill names the sender's address, or a person added an amount for this bill
+// from the same address before.
+func (s *Store) knownBillSender(from string, billID int64, rules []EmailRule, ruleID *int64) bool {
+	addr := senderAddress(from)
+	if addr == "" {
+		return false
+	}
+	for _, r := range rules {
+		if ruleID != nil && r.ID == *ruleID && r.BillID != nil && *r.BillID == billID && strings.TrimSpace(r.FromContains) != "" && containsAny(addr, r.FromContains) {
+			return true
+		}
+	}
+	rows, err := s.DB.Query(`SELECT DISTINCT sender FROM email_items WHERE approved=1 AND kind='bill_notice' AND bill_id=?`, billID)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sender string
+		if rows.Scan(&sender) == nil && senderAddress(sender) == addr {
+			return true
+		}
+	}
+	return false
 }
 
 func trunc(s string, n int) string {
@@ -697,7 +746,7 @@ func (s *Store) ResolveEmailItem(uid, id int64, action string, fix EmailItem, ca
 	if it.Status == "review" {
 		return it, errors.New(it.Note)
 	}
-	_, err = s.DB.Exec(`UPDATE email_items SET kind=?,amount_cents=?,payee=?,account_id=?,bill_id=?,status=?,transaction_id=?,note=? WHERE id=?`,
+	_, err = s.DB.Exec(`UPDATE email_items SET kind=?,amount_cents=?,payee=?,account_id=?,bill_id=?,status=?,transaction_id=?,note=?,approved=1 WHERE id=?`,
 		it.Kind, it.AmountCents, it.Payee, nullID(it.AccountID), nullID(it.BillID), it.Status, nullID(it.TransactionID), it.Note, id)
 	return it, err
 }
