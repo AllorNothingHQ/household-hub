@@ -535,19 +535,22 @@ func (s *Store) BillDues(uid int64, from, to time.Time) ([]BillDue, error) {
 
 // PayBill marks one due date paid. With record=true it also adds the expense transaction.
 func (s *Store) PayBill(uid, billID int64, occ, paidDate string, amount int64, record bool) error {
-	return s.payBill(uid, billID, occ, paidDate, amount, record, "manual", 0)
+	return s.payBill(uid, billID, occ, paidDate, amount, record, "manual", 0, false)
 }
 
 // LinkBillPayment marks a due date paid by an existing (imported or emailed) transaction.
 func (s *Store) LinkBillPayment(uid, billID int64, occ, paidDate string, amount, txID int64) error {
-	if err := s.payBill(uid, billID, occ, paidDate, amount, false, "", txID); err != nil {
+	if err := s.payBill(uid, billID, occ, paidDate, amount, false, "", txID, false); err != nil {
 		return err
 	}
 	_, err := s.DB.Exec(`UPDATE transactions SET bill_id=? WHERE id=?`, billID, txID)
 	return err
 }
 
-func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, record bool, source string, linkTx int64) error {
+var errAlreadyPaid = errors.New("this due date is already paid")
+
+// payBill with once=true changes nothing and returns errAlreadyPaid when the due date is paid already.
+func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, record bool, source string, linkTx int64, once bool) error {
 	b, err := s.GetBill(uid, billID)
 	if err != nil {
 		return err
@@ -560,6 +563,15 @@ func (s *Store) payBill(uid, billID int64, occ, paidDate string, amount int64, r
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if once {
+		var n int
+		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM bill_payments WHERE bill_id=? AND occ_date=?`, b.ID, occ).Scan(&n); err != nil {
+			return err
+		}
+		if n > 0 {
+			return errAlreadyPaid
+		}
+	}
 	var txID any
 	if linkTx != 0 {
 		txID = linkTx

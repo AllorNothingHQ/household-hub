@@ -607,7 +607,7 @@ func (s *Store) applyItem(uid int64, it *EmailItem, categoryID *int64, send Send
 			amt = b.AmountCents
 		}
 		// record=false: the money itself shows up from the bank or PayPal side, so it is not counted twice
-		if err := s.payBill(uid, b.ID, best, date, amt, false, "", 0); err != nil {
+		if err := s.payBill(uid, b.ID, best, date, amt, false, "", 0, false); err != nil {
 			it.Status, it.Note = "review", err.Error()
 			return
 		}
